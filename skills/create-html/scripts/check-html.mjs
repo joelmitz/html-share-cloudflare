@@ -249,27 +249,31 @@ export function checkHtml(source, { baseDir } = {}) {
   const coined = prose.match(/[一-龠ぁ-んァ-ヶ]{1,6}の係|本番への?配置|未配置|配置(後|直後|待ち|しました|します|する)/g);
   if (coined) warn.push(`${coined.length} phrase(s) rename an established IT term ("${coined[0]}"); write "デプロイ", "Lambda" or the product name as engineers say it`);
   if (parenHeads.length) warn.push(`${parenHeads.length} heading(s) carry a parenthetical ("${parenHeads[0].slice(0, 30)}"); keep the title to one short phrase and move the detail into the text`);
-  // Japanese becomes hard to read as soon as two sentences run together in one block, so in Japanese text
-  // any two sentences joined without a break are flagged (paragraphs, list items, table cells).
-  // Full stops inside brackets do not end a sentence. English keeps the looser paragraph limit.
-  const sentenceEnds = (s) => {
+  // Japanese prose reads best as ordinary paragraphs. Breaking the line after every sentence (a <br> after each
+  // full stop, or one display:block span per sentence) scatters the thought, so that is flagged, and so is a
+  // paragraph that grows past about 220 characters or five sentences. Full stops inside brackets do not end a sentence.
+  // English keeps the looser paragraph limit.
+  const sentenceCount = (s) => {
     let depth = 0, ends = 0;
     [...s].forEach((ch, i) => {
       if ('「（(『【'.includes(ch)) depth++;
       else if ('」）)』】'.includes(ch)) depth = Math.max(0, depth - 1);
       else if (ch === '。' && depth === 0 && s.slice(i + 1).trim()) ends++;
     });
-    return ends;
+    return ends + 1;
   };
-  const unbroken = [...body.replace(/<svg[\s\S]*?<\/svg>/gi, (m) => ' '.repeat(m.length))
+  const proseBlocks = [...body.replace(/<svg[\s\S]*?<\/svg>/gi, (m) => ' '.repeat(m.length))
     .matchAll(/<(p|li|td|dd)\b[^>]*>((?:(?!<\/?(?:p|li|td|dd|ul|ol|div)\b)[\s\S])*)/gi)]
-    .flatMap((m) => m[2].replace(/<br\s*\/?>|<span class="sent">/gi, '\n').replace(/<[^>]+>/g, '').split('\n')
-      .map((text) => ({ index: m.index, text: text.trim() })))
-    .filter(({ text }) => {
-      if (/[\u3040-\u30ff\u4e00-\u9fff]/.test(text)) return text.length >= 60 && sentenceEnds(text) >= 1;
-      return text.length >= 600 && (text.match(/[.!?](?=\s|$)/g) ?? []).length >= 5;
-    });
-  if (unbroken.length) warn.push(`${unbroken.length} block(s) run sentences together without a break (first one in "${sectionAt(body, unbroken[0].index)}"); in Japanese, break the line after each sentence or split the paragraph or item`);
+    .map((m) => ({ index: m.index, html: m[2], text: m[2].replace(/<[^>]+>/g, '').trim() }));
+  const longParas = proseBlocks.filter(({ text }) => {
+    if (/[぀-ヿ一-鿿]/.test(text)) return text.length > 220 || sentenceCount(text) >= 5;
+    return text.length >= 600 && (text.match(/[.!?](?=\s|$)/g) ?? []).length >= 5;
+  });
+  if (longParas.length) warn.push(`${longParas.length} paragraph(s) run too long (first one in "${sectionAt(body, longParas[0].index)}"); keep a paragraph to two to four sentences and about 220 characters, and split it where the topic turns`);
+  const sentBlock = /\.sent\s*\{[^}]*display\s*:\s*block/i.test(source);
+  const perLine = proseBlocks.filter(({ html }) =>
+    (html.match(/。\s*<br\s*\/?>/gi) ?? []).length >= 2 || (sentBlock && (html.match(/<span class="sent">/gi) ?? []).length >= 3));
+  if (perLine.length) warn.push(`${perLine.length} paragraph(s) break the line after every sentence (first one in "${sectionAt(body, perLine[0].index)}"); join the sentences into an ordinary paragraph instead of a <br> or a display:block span per sentence`);
   const tables = (source.match(/<table\b/gi) ?? []).length;
   if (tables > 5) warn.push(`${tables} tables; more than five usually means the structure, not the content, is heavy`);
   // Busy sections: a long table or list usually means rows were appended after each round of feedback.
