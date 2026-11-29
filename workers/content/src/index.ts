@@ -80,6 +80,7 @@ function decodeCidrs(cidrParam: string): string[] | null {
 function securityHeaders(env: Env, contentType: string): Headers {
   const headers = new Headers();
   headers.set('content-type', contentType);
+  // 管理面の Service Worker に写しを渡しても、閲覧ページ自体のサンドボックスと通信制限は維持する。
   headers.set(
     'content-security-policy',
     `default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; font-src data:; media-src data:; frame-src 'none'; connect-src 'none'; form-action 'none'; frame-ancestors ${env.CONSOLE_ORIGIN}; base-uri 'none'; sandbox allow-scripts`,
@@ -150,6 +151,14 @@ export default {
     const object = await env.CONTENT.get(key);
     if (!object) return failure(env, 404, 'Not found.');
     const headers = securityHeaders(env, object.httpMetadata?.contentType ?? 'application/octet-stream');
+    // 署名付きURLを使う管理面の GET/HEAD だけに、資格情報なしで読み取りを許可する。
+    if (!isPublicOg) {
+      headers.append('vary', 'Origin');
+      if (request.headers.get('origin') === env.CONSOLE_ORIGIN) {
+        headers.set('access-control-allow-origin', env.CONSOLE_ORIGIN);
+        headers.set('access-control-allow-methods', 'GET, HEAD');
+      }
+    }
     return new Response(request.method === 'HEAD' ? null : object.body, { status: 200, headers });
   },
 };

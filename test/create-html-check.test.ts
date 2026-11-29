@@ -8,9 +8,9 @@ import { checkHtml } from '../skills/create-html/scripts/check-html.mjs';
 
 const template = readFileSync(new URL('../skills/create-html/assets/brief-template.html', import.meta.url), 'utf8');
 // Prose placeholders get sentence-length text, so the filled template is a realistic page rather than a row of labels.
-// Each sentence ends the line, as the Japanese writing rule asks.
+// The sentences run on as one ordinary paragraph, as the Japanese writing rule asks.
 const filled = template.replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key: string) =>
-  /LEAD|EXPLANATION|BODY/.test(key) ? Array(4).fill(`サンプル ${key.toLowerCase()} の説明文がここに入る。`).join('<br>') : `サンプル ${key.toLowerCase()}`);
+  /LEAD|EXPLANATION|BODY/.test(key) ? Array(3).fill(`サンプル ${key.toLowerCase()} の説明文がここに入る。`).join('') : `サンプル ${key.toLowerCase()}`);
 
 test('the filled template passes every check', () => {
   const { ng, warn } = checkHtml(filled);
@@ -106,16 +106,21 @@ test('warns when an established IT term is renamed', () => {
   assert.ok(!checkHtml(add('<p>予約の通知は、本番へデプロイした通知の Lambda が送ります。</p>')).warn.some((line: string) => line.includes('established IT term')));
 });
 
-test('warns about Japanese sentences joined without a break', () => {
+test('warns about paragraphs broken after every sentence and paragraphs that run too long', () => {
   const sentence = 'パン屋の朝は早く、四時には窯に火が入ります。';
   const second = '焼き上がった食パンと丸パンは、粗熱を取ってから開店の六時までに表の棚へ並べます。';
-  const joined = (markup: string) => checkHtml(filled.replace('<div class="table-wrap">', `${markup}<div class="table-wrap">`))
-    .warn.some((line: string) => line.includes('run sentences together without a break'));
-  assert.ok(joined(`<p>${sentence}${second}</p>`), 'two sentences in one paragraph');
-  assert.ok(joined(`<ul><li>${sentence}${second}</li></ul>`), 'two sentences in one list item');
-  assert.ok(!joined(`<p>${sentence}<br>${second}</p>`), 'a line break after each sentence');
-  assert.ok(!joined(`<p><span class="sent">${sentence}</span><span class="sent">${second}</span></p>`), 'one span per sentence');
-  assert.ok(!joined(`<p>店長いわく「生地は寝かせる。焦らない。」とのことで、仕込みは前の晩に済ませておきます。</p>`), 'full stops inside brackets');
+  const third = '売り切れた棚には、昼前にもう一度焼いた分を足します。';
+  const warnsFor = (markup: string, phrase: string) => checkHtml(filled.replace('<div class="table-wrap">', `${markup}<div class="table-wrap">`))
+    .warn.some((line: string) => line.includes(phrase));
+  const perLine = (markup: string) => warnsFor(markup, 'break the line after every sentence');
+  const long = (markup: string) => warnsFor(markup, 'run too long');
+  assert.ok(perLine(`<p>${sentence}<br>${second}<br>${third}</p>`), 'a line break after each sentence');
+  assert.ok(perLine(`<style>.sent{display:block}</style><p><span class="sent">${sentence}</span><span class="sent">${second}</span><span class="sent">${third}</span></p>`), 'one block span per sentence');
+  assert.ok(!perLine(`<p>${sentence}${second}${third}</p>`), 'an ordinary paragraph');
+  assert.ok(!long(`<p>${sentence}${second}${third}</p>`), 'three sentences in one paragraph');
+  assert.ok(long(`<p>${sentence}${second}${third}${sentence}${second}</p>`), 'five sentences in one paragraph');
+  assert.ok(long(`<p>${second.repeat(6)}</p>`.replace(/。(?=.)/g, '、')), 'one paragraph past 220 characters');
+  assert.ok(!long(`<p>店長いわく「生地は寝かせる。焦らない。急がない。待つ。」とのことで、仕込みは前の晩に済ませておきます。</p>`), 'full stops inside brackets');
 });
 
 const breads = ['Sourdough', 'Rye', 'Baguette', 'Brioche', 'Ciabatta', 'Focaccia', 'Bagel', 'Croissant', 'Pretzel', 'Challah'];
