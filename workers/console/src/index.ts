@@ -26,11 +26,12 @@ const INBOX_SESSION_ID = 'inbox';
 const encoder = new TextEncoder();
 let privateKeyPromise: Promise<CryptoKey> | undefined;
 
+// 写しは Service Worker が閲覧面から取得し、管理面の CSP を継承する srcdoc で表示する。
 function securityHeaders(env: Env, extra: Record<string, string> = {}): Headers {
   const headers = new Headers();
   headers.set(
     'content-security-policy',
-    `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src ${env.CONTENT_ORIGIN}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+    `default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self' data:; connect-src 'self' ${env.CONTENT_ORIGIN}; frame-src ${env.CONTENT_ORIGIN}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
   );
   headers.set('x-content-type-options', 'nosniff');
   headers.set('x-frame-options', 'DENY');

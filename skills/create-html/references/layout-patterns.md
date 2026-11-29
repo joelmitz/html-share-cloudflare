@@ -65,6 +65,7 @@ Use this for any difference between two versions: a revision, an old and new edi
 - Include the real material the decision is about: the full paragraph for text, a rendered image for layout or visuals. Do not ask for a judgment from a description.
 - Real material means the one or two images each decision needs, chosen so the decision box next to them says what to look at. A row of candidate images with no decision attached leaves the reader unsure what is being asked.
 - Count the decisions before building. Sections with no decision shrink to one table or a few lines, the hero headline states how many decisions the page asks for, and the decision sections come first.
+- When the decision is between visual options (a button, a component, a figure placement), do not crop the changed part. Apply each option to the whole screen it lives on (the full app view or the full slide), capture it at 2× scale, and lay the captures out in two columns on desktop (a 2 × 2 grid for four options) and one column on phones. Wrap each image in a `figure` with `data-zoom` so it opens full screen, and shrink the images (about 130 KB each) to keep the page near 1 MB.
 - When proposing to add, move, or remove an item in a sequence (slides, steps, chapters), show two or three neighbors on each side in one strip and mark where the candidate goes. Candidates shown alone cannot be judged in their flow.
 
 ## Review checklist
@@ -156,7 +157,7 @@ When laying out a schedule someone sent, show why it has that shape:
 
 ## Key figures
 
-Use metric cards only when the numbers are independently meaningful. Keep the number large, the label short, and the explanation to one line. Do not turn ordinary prose into artificial metrics.
+Use metric cards only when the numbers are independently meaningful. Keep the label short and the explanation to one line, and do not blow a single number up into an oversized tile; a number reads better in a sentence or as a bar next to what it is compared with. Do not turn ordinary prose into artificial metrics.
 
 ## Content rules
 

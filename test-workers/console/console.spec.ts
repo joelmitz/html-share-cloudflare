@@ -75,6 +75,10 @@ test('auth boundary: landing is public, /app and owner API require Access JWT', 
     headers: { 'cf-access-jwt-assertion': await ownerJwt() },
   });
   expect(allowedPage.status).toBe(200);
+  const csp = allowedPage.headers.get('content-security-policy')?.split(';').map((directive) => directive.trim());
+  expect(csp).toContain(`connect-src 'self' ${testEnv.CONTENT_ORIGIN}`);
+  expect(csp).toContain("font-src 'self' data:");
+  expect(csp).toContain("media-src 'self' data:");
 });
 
 test('pairing claim succeeds once and is rejected afterwards (real D1)', async () => {
