@@ -53,7 +53,36 @@ test('serves a signed URL with the sandboxed CSP (interop with the CLI format)',
   expect(response.status).toBe(200);
   expect(await response.text()).toBe('<h1>Demo</h1>');
   expect(response.headers.get('content-security-policy')).toContain('sandbox allow-scripts');
+  expect(response.headers.get('content-security-policy')).toContain("connect-src 'none'");
   expect(response.headers.get('content-security-policy')).toContain('frame-ancestors https://console.example.com');
+});
+
+test('allows CORS only for console-origin GET and HEAD with a valid signed URL', async () => {
+  const signed = await signUrl('/pages/demo/index.html');
+  const origin = 'https://console.example.com';
+  for (const method of ['GET', 'HEAD']) {
+    const response = await SELF.fetch(signed, { method, headers: { origin } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('access-control-allow-origin')).toBe(origin);
+    expect(response.headers.get('access-control-allow-methods')).toBe('GET, HEAD');
+    expect(response.headers.get('access-control-allow-credentials')).toBeNull();
+    expect(response.headers.get('vary')).toBe('Origin');
+    expect(await response.text()).toBe(method === 'HEAD' ? '' : '<h1>Demo</h1>');
+  }
+  for (const headers of [{}, { origin: 'null' }, { origin: `${origin}.other.example` }]) {
+    const response = await SELF.fetch(signed, { headers });
+    expect(response.headers.get('access-control-allow-origin')).toBeNull();
+    expect(response.headers.get('vary')).toBe('Origin');
+  }
+  for (const [url, method, status] of [
+    [signed, 'POST', 405],
+    [signed, 'OPTIONS', 405],
+    [`${CONTENT}/pages/demo/index.html`, 'GET', 403],
+  ] as const) {
+    const response = await SELF.fetch(url, { method, headers: { origin } });
+    expect(response.status).toBe(status);
+    expect(response.headers.get('access-control-allow-origin')).toBeNull();
+  }
 });
 
 test('rejects tampered or unsigned requests', async () => {

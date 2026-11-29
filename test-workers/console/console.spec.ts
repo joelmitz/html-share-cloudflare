@@ -125,6 +125,10 @@ test('auth boundary: landing is public, /app and owner API require Access JWT', 
     headers: { 'cf-access-jwt-assertion': await ownerJwt() },
   });
   expect(allowedPage.status).toBe(200);
+  const csp = allowedPage.headers.get('content-security-policy')?.split(';').map((directive) => directive.trim());
+  expect(csp).toContain(`connect-src 'self' ${testEnv.CONTENT_ORIGIN}`);
+  expect(csp).toContain("font-src 'self' data:");
+  expect(csp).toContain("media-src 'self' data:");
   expect(await allowedPage.text()).toBe('<h1>App</h1>');
   // ASSETS（env.ASSETS.fetch経由）の応答にも、他のレスポンスと同じセキュリティ
   // ヘッダーが自前で重ねられていることを確認する（設計§5、serveStatic参照）。
