@@ -31,11 +31,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh label create upstream-watch \
-            --repo "${GITHUB_REPOSITORY}" \
-            --description "Upstream change watch notifications" \
-            --color "1d76db" \
-            --force
+          if ! gh api "repos/${GITHUB_REPOSITORY}/labels/upstream-watch" >/dev/null 2>&1; then
+            gh label create upstream-watch \
+              --repo "${GITHUB_REPOSITORY}" \
+              --description "Upstream change watch notifications" \
+              --color "1d76db"
+          fi
       - name: Check upstream and notify on change
         env:
           GH_TOKEN: ${{ github.token }}

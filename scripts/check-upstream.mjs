@@ -4,10 +4,10 @@
  * 新コミットまたは履歴置き換えを検知したときだけ Issue で通知する。
  *
  * fork のブランチ・タグ・ファイルへは一切書き込まない。
- * 確認済み SHA は専用ラベル（upstream-watch）かつ github-actions[bot] 作成の
- * 通知 Issue（open / closed）の本文・bot コメント末尾にある
- * `<!-- upstream-seen: <40桁SHA> -->` マーカーのうち作成時刻（createdAt）が最新のものから取得し、
- * 未通知時は既定の初期 SHA を使う。
+ * 状態取得は検索インデックスに依存しない GitHub REST API（--paginate --slurp で全ページ取得）を使い、
+ * 専用ラベル（upstream-watch）かつ github-actions[bot] 作成の通知 Issue（PR 除外）と
+ * その bot コメント末尾の `<!-- upstream-seen: <40桁SHA> -->` マーカーのうち
+ * 作成時刻（created_at）が最新のものを採用する。未通知時は既定の初期 SHA を使う。
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -32,11 +32,12 @@ export function extractSeenSha(text) {
   return last;
 }
 
-export function isTrustedNotifier(author) {
-  if (!author || typeof author !== 'object') return false;
-  const login = String(author.login ?? '').toLowerCase();
+export function isTrustedNotifier(actor) {
+  if (!actor || typeof actor !== 'object') return false;
+  const login = String(actor.login ?? '').toLowerCase();
   if (!TRUSTED_BOT_LOGINS.has(login)) return false;
-  if (Object.hasOwn(author, 'is_bot') && author.is_bot !== true) return false;
+  if (Object.hasOwn(actor, 'is_bot') && actor.is_bot !== true) return false;
+  if (Object.hasOwn(actor, 'type') && String(actor.type).toLowerCase() !== 'bot') return false;
   return true;
 }
 
@@ -45,38 +46,61 @@ function hasWatchLabel(issue) {
   return issue.labels.some((label) => (typeof label === 'string' ? label : label?.name) === UPSTREAM_WATCH_LABEL);
 }
 
+function issueActor(item) {
+  return item?.user ?? item?.author ?? null;
+}
+
+function itemCreatedAt(item) {
+  return item?.created_at ?? item?.createdAt ?? '';
+}
+
 function timestampMs(iso) {
   const ms = Date.parse(String(iso ?? ''));
   return Number.isFinite(ms) ? ms : -1;
 }
 
 /**
- * 専用ラベル付き・bot 作成の通知 Issue 一覧（open / closed 両方）から、
- * 個々の通知記録（Issue 本文=issue.createdAt、bot コメント=comment.createdAt）の作成時刻で
- * 最新の確認済み SHA と、追記先の open Issue 番号を取り出す。Issue の updatedAt は使わない。
+ * `gh api --paginate --slurp` が返すページ配列（例: `[[...page1], [...page2]]`）を 1 次元配列へ結合する。
+ */
+export function parsePaginatedPages(rawJson) {
+  const parsed = JSON.parse(rawJson);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.flatMap((page) => (Array.isArray(page) ? page : [page]));
+}
+
+export function isTrustedWatchIssue(issue) {
+  if (!issue || typeof issue !== 'object') return false;
+  if (Object.hasOwn(issue, 'pull_request') && issue.pull_request != null) return false;
+  return hasWatchLabel(issue) && isTrustedNotifier(issueActor(issue));
+}
+
+/**
+ * 専用ラベル付き・bot 作成の通知 Issue 一覧（open / closed 両方、PR 除外）から、
+ * 個々の通知記録（Issue 本文=created_at、bot コメント=created_at）の作成時刻で
+ * 最新の確認済み SHA と、追記先の open Issue 番号を取り出す。Issue の updated_at は使わない。
  */
 export function resolveWatchState(issues, initialSha = INITIAL_UPSTREAM_SHA) {
-  const trustedIssues = (issues ?? []).filter(
-    (issue) => issue && hasWatchLabel(issue) && isTrustedNotifier(issue.author),
-  );
+  const trustedIssues = (issues ?? []).filter(isTrustedWatchIssue);
 
   const openIssues = trustedIssues
     .filter((issue) => String(issue.state ?? '').toUpperCase() === 'OPEN')
-    .sort((a, b) => timestampMs(b.createdAt) - timestampMs(a.createdAt) || Number(b.number) - Number(a.number));
+    .sort((a, b) => timestampMs(itemCreatedAt(b)) - timestampMs(itemCreatedAt(a)) || Number(b.number) - Number(a.number));
   const openIssueNumber = openIssues.length > 0 ? Number(openIssues[0].number) : null;
 
   const records = [];
   for (const issue of trustedIssues) {
     const bodySha = extractSeenSha(issue.body);
+    const bodyCreatedAt = itemCreatedAt(issue);
     if (bodySha) {
-      records.push({ sha: bodySha, createdAt: issue.createdAt ?? '', ms: timestampMs(issue.createdAt) });
+      records.push({ sha: bodySha, createdAt: bodyCreatedAt, ms: timestampMs(bodyCreatedAt) });
     }
     const comments = Array.isArray(issue.comments) ? issue.comments : [];
     for (const comment of comments) {
-      if (!isTrustedNotifier(comment?.author)) continue;
+      if (!isTrustedNotifier(issueActor(comment))) continue;
       const commentSha = extractSeenSha(comment.body);
+      const commentCreatedAt = itemCreatedAt(comment);
       if (commentSha) {
-        records.push({ sha: commentSha, createdAt: comment.createdAt ?? '', ms: timestampMs(comment.createdAt) });
+        records.push({ sha: commentSha, createdAt: commentCreatedAt, ms: timestampMs(commentCreatedAt) });
       }
     }
   }
@@ -168,6 +192,24 @@ export function formatNotificationBody({
   return lines.join('\n');
 }
 
+function ghApiPaginated(endpoint) {
+  const raw = execFileSync('gh', ['api', '--paginate', '--slurp', endpoint], {
+    encoding: 'utf8',
+  });
+  return parsePaginatedPages(raw);
+}
+
+function fetchTrustedWatchIssuesWithComments(repo) {
+  const issues = ghApiPaginated(
+    `repos/${repo}/issues?labels=${encodeURIComponent(UPSTREAM_WATCH_LABEL)}&state=all&per_page=100`,
+  ).filter(isTrustedWatchIssue);
+
+  return issues.map((issue) => ({
+    ...issue,
+    comments: ghApiPaginated(`repos/${repo}/issues/${issue.number}/comments?per_page=100`),
+  }));
+}
+
 function main() {
   const repo = process.env.GITHUB_REPOSITORY;
   if (!repo) {
@@ -192,19 +234,7 @@ function main() {
       encoding: 'utf8',
     }).trim();
 
-    const issuesJson = execFileSync(
-      'gh',
-      [
-        'issue', 'list',
-        '--repo', repo,
-        '--label', UPSTREAM_WATCH_LABEL,
-        '--state', 'all',
-        '--limit', '100',
-        '--json', 'number,state,title,body,author,createdAt,labels,comments',
-      ],
-      { encoding: 'utf8' },
-    );
-    const issues = JSON.parse(issuesJson);
+    const issues = fetchTrustedWatchIssuesWithComments(repo);
     const { lastSeenSha, openIssueNumber } = resolveWatchState(issues, initialSha);
     const change = classifyUpstreamChange(bareDir, lastSeenSha, upstreamHeadSha);
 

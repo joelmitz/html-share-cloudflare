@@ -10,14 +10,15 @@ import {
   formatNotificationBody,
   INITIAL_UPSTREAM_SHA,
   isTrustedNotifier,
+  parsePaginatedPages,
   resolveWatchState,
   UPSTREAM_WATCH_LABEL,
   UPSTREAM_WATCH_TITLE,
 } from '../scripts/check-upstream.mjs';
 
-const BOT_AUTHOR = { is_bot: true, login: 'app/github-actions' };
-const BOT_REST_AUTHOR = { login: 'github-actions[bot]' };
-const HUMAN_AUTHOR = { is_bot: false, login: 'joelmitz' };
+const BOT_REST = { login: 'github-actions[bot]', type: 'Bot' };
+const BOT_GRAPHQL = { is_bot: true, login: 'app/github-actions' };
+const HUMAN_REST = { login: 'joelmitz', type: 'User' };
 const WATCH_LABELS = [{ name: UPSTREAM_WATCH_LABEL }];
 
 function git(cwd: string, ...args: string[]): string {
@@ -45,14 +46,15 @@ test('extractSeenSha returns the latest upstream-seen marker SHA', () => {
 });
 
 test('isTrustedNotifier accepts only github-actions bot accounts', () => {
-  assert.equal(isTrustedNotifier(BOT_AUTHOR), true);
-  assert.equal(isTrustedNotifier(BOT_REST_AUTHOR), true);
-  assert.equal(isTrustedNotifier(HUMAN_AUTHOR), false);
+  assert.equal(isTrustedNotifier(BOT_REST), true);
+  assert.equal(isTrustedNotifier(BOT_GRAPHQL), true);
+  assert.equal(isTrustedNotifier(HUMAN_REST), false);
+  assert.equal(isTrustedNotifier({ login: 'github-actions[bot]', type: 'User' }), false);
   assert.equal(isTrustedNotifier({ is_bot: false, login: 'app/github-actions' }), false);
   assert.equal(isTrustedNotifier(null), false);
 });
 
-test('resolveWatchState uses initial SHA when empty, and selects latest by record createdAt (not issue updatedAt)', () => {
+test('resolveWatchState uses initial SHA when empty, and selects latest by record created_at (not issue updated_at)', () => {
   assert.deepEqual(resolveWatchState([]), {
     lastSeenSha: INITIAL_UPSTREAM_SHA,
     openIssueNumber: null,
@@ -61,33 +63,33 @@ test('resolveWatchState uses initial SHA when empty, and selects latest by recor
   const shaOld = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const shaNew = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-  // 回帰1: 古い closed Issue に人が後から普通の追記をしても、updatedAt に引きずられず最新通知の createdAt を選ぶ
+  // 回帰1: 古い closed Issue に人が後から普通の追記をしても、updated_at に引きずられず最新通知の created_at を選ぶ
   const state = resolveWatchState([
     {
       number: 30,
-      state: 'CLOSED',
+      state: 'closed',
       title: UPSTREAM_WATCH_TITLE,
-      author: BOT_AUTHOR,
+      user: BOT_REST,
       labels: WATCH_LABELS,
-      createdAt: '2026-12-01T03:23:00Z',
-      updatedAt: '2026-12-02T09:00:00Z', // 人の追記で updatedAt が最新になっている
+      created_at: '2026-12-01T03:23:00Z',
+      updated_at: '2026-12-02T09:00:00Z',
       body: `old notice\n<!-- upstream-seen: ${shaOld} -->`,
       comments: [
         {
-          author: HUMAN_AUTHOR,
-          createdAt: '2026-12-02T09:00:00Z',
+          user: HUMAN_REST,
+          created_at: '2026-12-02T09:00:00Z',
           body: 'あとで確認します',
         },
       ],
     },
     {
       number: 31,
-      state: 'OPEN',
+      state: 'open',
       title: UPSTREAM_WATCH_TITLE,
-      author: BOT_AUTHOR,
+      user: BOT_REST,
       labels: WATCH_LABELS,
-      createdAt: '2026-12-02T03:23:00Z',
-      updatedAt: '2026-12-02T03:23:00Z',
+      created_at: '2026-12-02T03:23:00Z',
+      updated_at: '2026-12-02T03:23:00Z',
       body: `new notice\n<!-- upstream-seen: ${shaNew} -->`,
       comments: [],
     },
@@ -95,51 +97,105 @@ test('resolveWatchState uses initial SHA when empty, and selects latest by recor
   assert.deepEqual(state, { lastSeenSha: shaNew, openIssueNumber: 31 });
 });
 
-test('resolveWatchState ignores human comments containing upstream-seen markers and unlabeled same-title issues', () => {
+test('resolveWatchState ignores human comments with markers, unlabeled same-title issues, and pull requests', () => {
   const shaBot = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const shaSpoofed = 'cccccccccccccccccccccccccccccccccccccccc';
 
-  // 回帰2: 人のコメント内マーカーは無視する
-  // 回帰3: ラベルなし同名 Issue は状態復元・追記先の両方から除外する
   const state = resolveWatchState([
     {
       number: 40,
-      state: 'CLOSED',
+      state: 'closed',
       title: UPSTREAM_WATCH_TITLE,
-      author: BOT_AUTHOR,
+      user: BOT_REST,
       labels: WATCH_LABELS,
-      createdAt: '2026-12-02T03:23:00Z',
+      created_at: '2026-12-02T03:23:00Z',
       body: `bot notice\n<!-- upstream-seen: ${shaBot} -->`,
       comments: [
         {
-          author: HUMAN_AUTHOR,
-          createdAt: '2026-12-02T05:00:00Z',
+          user: HUMAN_REST,
+          created_at: '2026-12-02T05:00:00Z',
           body: `human spoof\n<!-- upstream-seen: ${shaSpoofed} -->`,
         },
       ],
     },
     {
       number: 41,
-      state: 'OPEN',
+      state: 'open',
       title: UPSTREAM_WATCH_TITLE,
-      author: BOT_AUTHOR,
+      user: BOT_REST,
       labels: [], // ラベルなし同名 Issue
-      createdAt: '2026-12-02T06:00:00Z',
+      created_at: '2026-12-02T06:00:00Z',
       body: `unlabeled\n<!-- upstream-seen: ${shaSpoofed} -->`,
       comments: [],
     },
     {
       number: 42,
-      state: 'OPEN',
+      state: 'open',
       title: UPSTREAM_WATCH_TITLE,
-      author: HUMAN_AUTHOR,
-      labels: WATCH_LABELS, // 人間が立てた Issue
-      createdAt: '2026-12-02T07:00:00Z',
+      user: HUMAN_REST,
+      labels: WATCH_LABELS, // 人間作成 Issue
+      created_at: '2026-12-02T07:00:00Z',
       body: `human issue\n<!-- upstream-seen: ${shaSpoofed} -->`,
+      comments: [],
+    },
+    {
+      number: 43,
+      state: 'open',
+      title: UPSTREAM_WATCH_TITLE,
+      user: BOT_REST,
+      labels: WATCH_LABELS,
+      pull_request: { url: 'https://api.github.com/repos/example/repo/pulls/43' }, // REST issues API の PR 要素
+      created_at: '2026-12-02T08:00:00Z',
+      body: `pr\n<!-- upstream-seen: ${shaSpoofed} -->`,
       comments: [],
     },
   ]);
   assert.deepEqual(state, { lastSeenSha: shaBot, openIssueNumber: null });
+});
+
+test('parsePaginatedPages combines >100 comments so 101st bot marker prevents re-notification', () => {
+  const shaInitial = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const shaCurrent = 'dddddddddddddddddddddddddddddddddddddddd';
+
+  // 1ページ目: 人のコメント 100 件
+  const page1 = Array.from({ length: 100 }, (_, i) => ({
+    user: HUMAN_REST,
+    created_at: `2026-12-02T04:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`,
+    body: `human note ${i + 1}`,
+  }));
+  // 2ページ目: 101件目の bot 通知コメント
+  const page2 = [
+    {
+      user: BOT_REST,
+      created_at: '2026-12-02T06:00:00Z',
+      body: `bot follow-up\n<!-- upstream-seen: ${shaCurrent} -->`,
+    },
+  ];
+
+  const allComments = parsePaginatedPages(JSON.stringify([page1, page2]));
+  assert.equal(allComments.length, 101);
+
+  const state = resolveWatchState([
+    {
+      number: 50,
+      state: 'open',
+      title: UPSTREAM_WATCH_TITLE,
+      user: BOT_REST,
+      labels: WATCH_LABELS,
+      created_at: '2026-12-01T03:23:00Z',
+      body: `initial\n<!-- upstream-seen: ${shaInitial} -->`,
+      comments: allComments,
+    },
+  ]);
+  assert.deepEqual(state, { lastSeenSha: shaCurrent, openIssueNumber: 50 });
+
+  // 101件目のマーカーと現在の上流 SHA が一致するため再通知しない（unchanged）
+  const dir = mkdtempSync(path.join(tmpdir(), 'html-share-upstream-101-'));
+  try {
+    assert.deepEqual(classifyUpstreamChange(dir, state.lastSeenSha, shaCurrent), { kind: 'unchanged' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('classifyUpstreamChange distinguishes unchanged, new-commits, and history-replaced', () => {
