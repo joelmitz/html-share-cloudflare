@@ -1,0 +1,62 @@
+# 上流 1.0 に対する選択移植方針（方針 B）
+
+- 日付: 2026-12-02（JST）
+- 起草: agy（devvps02）
+- 承認: 2026-12-02 14:45:19 JST（じょえるさん承認・claude 統括経由）
+- 対象リポジトリ: `joelmitz/html-share-cloudflare`（上流: `minorun365/html-share`）
+
+## 1. 背景と経緯
+
+1. 上流 `minorun365/html-share` は commit `d3e115f00997a21536f4b7e62490437325ebfda1`（「共有くんのエンジンを、エンジンとインスタンスを分ける形の 1.0 に差し替えた」）で、親コミットを持たない root コミットとして 1.0 系へ全面刷新され、続けて `b9b5dea01ffb7d159007ca0a7cb4bd446cbcd3d2`（`signedViews`）が追加された。
+2. 当フォークの `origin/main`（`9db556b2c0e53709922d879b33344ca40956ac54`、0.3.0 系）および `origin/feature/multi-machine-publish`（`7640d9b53764897bdc0f1b327eac4c6b95a9b606`）と、上流 `upstream/main`（`b9b5dea`）の間には **git の共通祖先が存在しない**。
+3. このため定期同期ワークフロー（`.github/workflows/sync-upstream.yml`）の自動マージが失敗し、Issue #19（`main` 向け）・Issue #20（`feature/multi-machine-publish` 向け）が起票された。同期ワークフローは `disabled_manually` で停止済みである。
+
+## 2. 採用方針（方針 B）
+
+**0.3.0 系の Cloudflare 実装を維持し、上流 1.0 から有用かつ Cloudflare 構成に適合する機能だけをレビュー付き PR で選択移植する。**
+
+### 対象外・別見積の線引き
+
+| 項目 | 扱い | 理由 |
+|---|---|---|
+| `signedViews`（`b9b5dea`） | **対象外** | AWS CloudFront 署名付き Cookie 固有の機能であり、Cloudflare Workers / Access 構成に該当しない |
+| エンジン／インスタンス分離（`instance.mjs` / `instance.json` / `cdk.json` 等） | **別見積（本方針の初回対象外）** | CLI・設定ファイル・生成物全体へまたがる全面再設計となるため |
+| 定期同期ワークフローの再有効化・作り直し | **対象外** | 共通祖先のない履歴に対する自動同期は成立せず、選択移植へ移行するため |
+| 既存 `main` 履歴の書き換え・force push | **禁止** | 既存履歴と PR / Issue の追跡性を維持するため |
+
+## 3. 移植先ブランチの決定
+
+**主たる移植先（PR のマージ先）は `main` とする。**
+`feature/multi-machine-publish` への追従は、`main` へのマージ後に必要に応じて別 PR で行う（今回の承認スコープは `main` 反映までとし、`feature/multi-machine-publish` 追従・本番 deploy は別途承認を得て実施する）。
+
+### 根拠
+
+1. **既定ブランチの鮮度維持**: フォークの既定ブランチは `origin/main` であり、過去の同期（PR #17 / #18）でも先に `main` を更新してから `feature/multi-machine-publish` へ取り込む運用を採ってきた。`feature/multi-machine-publish` のみを移植先にすると `main` が陳腐化する。
+2. **本番系統との役割分離の明示**: 本番稼働系統（D1 `pages` / `publish_locks`、複数マシン publish、`workers/internal`）は `feature/multi-machine-publish` 側にある。`main` を正本の移植先としつつ、本番反映には `feature/multi-machine-publish` への追従と別途の deploy 承認が必要であることを明記することで、`main` マージだけで本番へ載ると誤認する事故を防ぐ。
+3. **共通部分の衝突リスクが極小**: `web/` や `src/bundle.ts` のページ埋め込み処理は `origin/main` と `origin/feature/multi-machine-publish` の差分が最小限（`src/bundle.ts` では `BuiltPage.visibility` のみ）であり、`main` へ入れた改善を後から `feature/multi-machine-publish` へ安全に追従できる。
+
+## 4. 上流 1.0 の機能棚卸しと初回移植候補の選定
+
+| 機能（上流 1.0 ソース） | 概要 | Cloudflare 適合性・規模 | 判定 |
+|---|---|---|---|
+| **本文幅拡張＋SVG 図文字サイズ調整**（`shell/page-widen.js`、`scripts/build.mjs` の埋め込み処理） | PC の広い画面で `.wrap` 等の上限を最大 `1220px` まで拡張し、SVG 図の文字サイズを本文比（`0.95` 倍・最小 `11px`）へ自動調整する | 閲覧面 HTML へのビルド時インライン埋め込みのみで完結。Worker / D1 / R2 / CSP 変更不要（小規模・低リスク） | **初回移植候補（採用）** |
+| サイトテーマ `glass`（`shell/themes/glass.css`） | すりガラス調のサイトテーマ追加 | `themes/site/` への追加が中心だが、現行 `themes/site/_base.css` との CSS 変数整合の確認が必要 | 次点候補（別 PR で検討） |
+| フォルダ名コピー補助（`shell/copy-name.js`） | `[data-copy]` ボタンのクリップボードコピー処理 | `bundle.ts` への条件付き埋め込みのみで実装可能。対象マークアップの需要次第 | 次点候補（別 PR で検討） |
+| 共有 URL の期限延長（`scripts/share-extension.mjs`） | 配布済み共有 URL のまま期限を延長する | `workers/content` / `workers/console`・D1 スキーマ変更を伴う中規模設計が必要 | 将来候補（別途設計） |
+| 保管庫からの復帰コマンド（`scripts/revive.mjs`） | 保管庫入りページの 1 コマンド復帰 | 既存 `src/retention.ts` / `src/config.ts` / CLI との設計調整が必要 | 将来候補（別途設計） |
+| `signedViews`（`b9b5dea`） | CloudFront 署名付き Cookie | AWS 固有 | 対象外 |
+| エンジン／インスタンス分離 | 複数インスタンス運用 | CLI・設定・生成物全体の再設計 | 別見積 |
+
+### 初回移植候補に `page-widen.js` を選んだ理由
+
+1. **既存アーキテクチャへの完全適合**: 当フォークの `src/bundle.ts`（`injectMobileHelpers`）は、閲覧面の厳格な CSP（`script-src 'unsafe-inline' data:`・`connect-src 'none'`）に合わせて `web/mobile-tables.js` 等を `</body>` 直前にインライン埋め込みしている。上流の `page-widen.js` も初回描画前に実行するためインライン埋め込みを前提としており、既存設計と完全に一致する。
+2. **閲覧体験への直接的な効果**: PC の広いウィンドウで本文が 940px 固定のまま余白が広がる問題と、SVG 図の文字が本文より過大に表示される問題を同時に改善できる。
+3. **低い回帰リスクと検証容易性**: 画面幅が狭い場合や狭い囲み（`maxWidth < 800`）、Marpit SVG、固定 `width`/`height` の SVG、`.hero` 内の SVG は対象外とする防御的実装であり、ユニットテストで埋め込み・閉じタグ混入防止・動作条件を自動検証できる。
+4. **両ブランチでの互換性**: `src/bundle.ts` の `injectMobileHelpers` 周辺は `main` と `feature/multi-machine-publish` で同一であり、将来の追従移植で競合しにくい。
+
+## 5. 進め方
+
+1. 本方針文書を PR として提出し、`luna` のレビュー PASS を得た後に `main` へマージする。
+2. マージ後、Issue #19・Issue #20 に経緯・共通祖先なし・方針 B の採用・本書へのリンクをコメントして close する。
+3. 初回移植候補（`page-widen.js` 移植＋ユニットテスト）を別ブランチ・別 PR として実装し、`luna` のレビュー PASS を得た後に `main` へマージする。
+4. デプロイおよび `feature/multi-machine-publish` への追従は本スコープ外とし、必要時に統括経由で別途承認を得る。
