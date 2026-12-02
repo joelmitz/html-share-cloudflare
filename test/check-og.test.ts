@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { bundleHtml } from '../src/bundle.js';
 import {
   checkOgUrl,
   CRAWLER_UA,
@@ -51,6 +55,47 @@ test('parseCliArgs parses positional URLs and rejects unknown flags', () => {
     { urls: ['https://a.example/1', 'https://a.example/2'] },
   );
   assert.throws(() => parseCliArgs(['--unknown']), /未対応のオプション/);
+});
+
+test('checkOgUrl handles real bundleHtml output with > and apostrophes in og:title', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'html-share-check-og-bundle-'));
+  const resolved = realpathSync(dir);
+  try {
+    const titles = ['A > B', "'Hello'", "L'été"];
+    for (const [idx, title] of titles.entries()) {
+      const file = path.join(dir, `p${idx}.html`);
+      writeFileSync(
+        file,
+        `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body><p>Summary body</p></body></html>`,
+      );
+      const html = bundleHtml(file, [resolved], 1024, {
+        siteName: '#HTML共有くん',
+        title,
+        imageUrl: 'https://content.example.com/og/card.jpg?v=1&x=2',
+      });
+
+      const fetchImpl: typeof fetch = async (input) => {
+        const u = String(input);
+        if (u === 'https://content.example.com/page/') {
+          return new Response(html, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+        }
+        if (u === 'https://content.example.com/og/card.jpg?v=1&x=2') {
+          return new Response(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), {
+            status: 200,
+            headers: { 'content-type': 'image/jpeg', 'content-length': '4' },
+          });
+        }
+        return new Response('Forbidden', { status: 403 });
+      };
+
+      const result = await checkOgUrl('https://content.example.com/page/', { fetchImpl });
+      assert.equal(result.ok, true, `expected ok for title ${title}, problems: ${result.problems.join(', ')}`);
+      assert.equal(result.tags['og:title'], title);
+      assert.equal(result.tags['og:image'], 'https://content.example.com/og/card.jpg?v=1&x=2');
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('checkOgUrl validates entities, comments, charset order, slow body timeout, and streaming image cap on a local server', async () => {

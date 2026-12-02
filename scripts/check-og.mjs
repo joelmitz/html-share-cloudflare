@@ -49,14 +49,24 @@ function extractHeadWithoutComments(html) {
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
 }
 
-/** <head> 内の <meta property="og:x" content="y"> / <meta name="twitter:x" ...> を拾う（コメント・script/style 除外・文字参照復号）。 */
+const META_TAG_RE = /<meta\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
+
+function matchAttrValue(attrs, namePattern) {
+  const re = new RegExp(`(?:^|\\s)${namePattern}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m = attrs.match(re);
+  if (!m) return undefined;
+  return m[1] !== undefined ? m[1] : m[2];
+}
+
+/** <head> 内の <meta property="og:x" content="y"> / <meta name="twitter:x" ...> を拾う（コメント・script/style 除外・引用符考慮・文字参照復号）。 */
 export function parseMetaTags(html) {
   const head = extractHeadWithoutComments(html);
   const tags = {};
-  const re = /<meta\b[^>]*>/gi;
-  for (const [tag] of head.matchAll(re)) {
-    const key = tag.match(/\s(?:property|name)\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase();
-    const rawValue = tag.match(/\scontent\s*=\s*["']([^"']*)["']/i)?.[1];
+  for (const match of head.matchAll(META_TAG_RE)) {
+    const attrs = match[1];
+    const rawKey = matchAttrValue(attrs, '(?:property|name)');
+    const rawValue = matchAttrValue(attrs, 'content');
+    const key = rawKey ? rawKey.toLowerCase() : null;
     if (key && rawValue !== undefined && !(key in tags)) {
       tags[key] = decodeHtmlEntities(rawValue);
     }
@@ -153,8 +163,15 @@ export async function checkOgUrl(
     if (!tags[key]) problems.push(`${key} がありません`);
   }
 
-  const charsetAt = head.search(/<meta\b[^>]*\scharset\s*=/i);
-  const ogTitleAt = head.search(/<meta\b[^>]*\s(?:property|name)\s*=\s*["']og:title["']/i);
+  let charsetAt = -1;
+  let ogTitleAt = -1;
+  for (const match of head.matchAll(META_TAG_RE)) {
+    const attrs = match[1];
+    const index = match.index ?? -1;
+    if (charsetAt < 0 && /(?:^|\s)charset\s*=/i.test(attrs)) charsetAt = index;
+    const key = matchAttrValue(attrs, '(?:property|name)')?.toLowerCase();
+    if (ogTitleAt < 0 && key === 'og:title') ogTitleAt = index;
+  }
   if (charsetAt >= 0 && ogTitleAt >= 0 && ogTitleAt < charsetAt) {
     problems.push('og:title が <meta charset> より前にあります（日本語が文字化けします）');
   }
