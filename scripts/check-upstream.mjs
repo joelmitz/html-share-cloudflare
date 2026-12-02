@@ -4,8 +4,10 @@
  * 新コミットまたは履歴置き換えを検知したときだけ Issue で通知する。
  *
  * fork のブランチ・タグ・ファイルへは一切書き込まない。
- * 確認済み SHA は通知 Issue（open / closed）の本文・コメント末尾にある
- * `<!-- upstream-seen: <40桁SHA> -->` マーカーから取得し、未通知時は既定の初期 SHA を使う。
+ * 確認済み SHA は専用ラベル（upstream-watch）かつ github-actions[bot] 作成の
+ * 通知 Issue（open / closed）の本文・bot コメント末尾にある
+ * `<!-- upstream-seen: <40桁SHA> -->` マーカーのうち作成時刻（createdAt）が最新のものから取得し、
+ * 未通知時は既定の初期 SHA を使う。
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,10 +17,12 @@ import { fileURLToPath } from 'node:url';
 
 export const UPSTREAM_REPO = 'minorun365/html-share';
 export const UPSTREAM_BRANCH = 'main';
+export const UPSTREAM_WATCH_LABEL = 'upstream-watch';
 export const UPSTREAM_WATCH_TITLE = '[upstream-watch] 上流 minorun365/html-share の更新検知';
 export const INITIAL_UPSTREAM_SHA = 'b9b5dea01ffb7d159007ca0a7cb4bd446cbcd3d2';
 
 const SEEN_RE = /<!--\s*upstream-seen:\s*([0-9a-f]{40})\s*-->/gi;
+const TRUSTED_BOT_LOGINS = new Set(['github-actions[bot]', 'app/github-actions']);
 
 export function extractSeenSha(text) {
   let last = null;
@@ -28,39 +32,59 @@ export function extractSeenSha(text) {
   return last;
 }
 
+export function isTrustedNotifier(author) {
+  if (!author || typeof author !== 'object') return false;
+  const login = String(author.login ?? '').toLowerCase();
+  if (!TRUSTED_BOT_LOGINS.has(login)) return false;
+  if (Object.hasOwn(author, 'is_bot') && author.is_bot !== true) return false;
+  return true;
+}
+
+function hasWatchLabel(issue) {
+  if (!Array.isArray(issue?.labels)) return false;
+  return issue.labels.some((label) => (typeof label === 'string' ? label : label?.name) === UPSTREAM_WATCH_LABEL);
+}
+
+function timestampMs(iso) {
+  const ms = Date.parse(String(iso ?? ''));
+  return Number.isFinite(ms) ? ms : -1;
+}
+
 /**
- * 通知 Issue 一覧（open / closed 両方）から、最新の確認済み SHA と既存の open Issue 番号を取り出す。
+ * 専用ラベル付き・bot 作成の通知 Issue 一覧（open / closed 両方）から、
+ * 個々の通知記録（Issue 本文=issue.createdAt、bot コメント=comment.createdAt）の作成時刻で
+ * 最新の確認済み SHA と、追記先の open Issue 番号を取り出す。Issue の updatedAt は使わない。
  */
 export function resolveWatchState(issues, initialSha = INITIAL_UPSTREAM_SHA) {
-  const matching = (issues ?? [])
-    .filter((issue) => issue && issue.title === UPSTREAM_WATCH_TITLE)
-    .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
+  const trustedIssues = (issues ?? []).filter(
+    (issue) => issue && hasWatchLabel(issue) && isTrustedNotifier(issue.author),
+  );
 
-  const openIssue = matching.find((issue) => String(issue.state ?? '').toUpperCase() === 'OPEN');
-  const openIssueNumber = openIssue ? Number(openIssue.number) : null;
+  const openIssues = trustedIssues
+    .filter((issue) => String(issue.state ?? '').toUpperCase() === 'OPEN')
+    .sort((a, b) => timestampMs(b.createdAt) - timestampMs(a.createdAt) || Number(b.number) - Number(a.number));
+  const openIssueNumber = openIssues.length > 0 ? Number(openIssues[0].number) : null;
 
-  let lastSeenSha = null;
-  for (const issue of matching) {
-    const comments = Array.isArray(issue.comments) ? [...issue.comments].reverse() : [];
-    for (const comment of comments) {
-      const sha = extractSeenSha(comment?.body);
-      if (sha) {
-        lastSeenSha = sha;
-        break;
-      }
+  const records = [];
+  for (const issue of trustedIssues) {
+    const bodySha = extractSeenSha(issue.body);
+    if (bodySha) {
+      records.push({ sha: bodySha, createdAt: issue.createdAt ?? '', ms: timestampMs(issue.createdAt) });
     }
-    if (lastSeenSha) break;
-    const sha = extractSeenSha(issue.body);
-    if (sha) {
-      lastSeenSha = sha;
-      break;
+    const comments = Array.isArray(issue.comments) ? issue.comments : [];
+    for (const comment of comments) {
+      if (!isTrustedNotifier(comment?.author)) continue;
+      const commentSha = extractSeenSha(comment.body);
+      if (commentSha) {
+        records.push({ sha: commentSha, createdAt: comment.createdAt ?? '', ms: timestampMs(comment.createdAt) });
+      }
     }
   }
 
-  return {
-    lastSeenSha: lastSeenSha ?? initialSha.toLowerCase(),
-    openIssueNumber,
-  };
+  records.sort((a, b) => b.ms - a.ms || String(b.createdAt).localeCompare(String(a.createdAt)));
+  const lastSeenSha = records.length > 0 ? records[0].sha : initialSha.toLowerCase();
+
+  return { lastSeenSha, openIssueNumber };
 }
 
 /**
@@ -173,10 +197,10 @@ function main() {
       [
         'issue', 'list',
         '--repo', repo,
+        '--label', UPSTREAM_WATCH_LABEL,
         '--state', 'all',
-        '--search', `in:title "${UPSTREAM_WATCH_TITLE}"`,
-        '--limit', '20',
-        '--json', 'number,state,title,body,comments,updatedAt',
+        '--limit', '100',
+        '--json', 'number,state,title,body,author,createdAt,labels,comments',
       ],
       { encoding: 'utf8' },
     );
@@ -207,9 +231,11 @@ function main() {
         stdio: 'inherit',
       });
     } else {
-      execFileSync('gh', ['issue', 'create', '--repo', repo, '--title', UPSTREAM_WATCH_TITLE, '--body-file', bodyFile], {
-        stdio: 'inherit',
-      });
+      execFileSync(
+        'gh',
+        ['issue', 'create', '--repo', repo, '--title', UPSTREAM_WATCH_TITLE, '--label', UPSTREAM_WATCH_LABEL, '--body-file', bodyFile],
+        { stdio: 'inherit' },
+      );
     }
   } finally {
     rmSync(workDir, { recursive: true, force: true });

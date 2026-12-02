@@ -9,9 +9,16 @@ import {
   extractSeenSha,
   formatNotificationBody,
   INITIAL_UPSTREAM_SHA,
+  isTrustedNotifier,
   resolveWatchState,
+  UPSTREAM_WATCH_LABEL,
   UPSTREAM_WATCH_TITLE,
 } from '../scripts/check-upstream.mjs';
+
+const BOT_AUTHOR = { is_bot: true, login: 'app/github-actions' };
+const BOT_REST_AUTHOR = { login: 'github-actions[bot]' };
+const HUMAN_AUTHOR = { is_bot: false, login: 'joelmitz' };
+const WATCH_LABELS = [{ name: UPSTREAM_WATCH_LABEL }];
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -37,57 +44,102 @@ test('extractSeenSha returns the latest upstream-seen marker SHA', () => {
   );
 });
 
-test('resolveWatchState uses initial SHA when no watch issues exist, and prefers latest comment/open issue', () => {
+test('isTrustedNotifier accepts only github-actions bot accounts', () => {
+  assert.equal(isTrustedNotifier(BOT_AUTHOR), true);
+  assert.equal(isTrustedNotifier(BOT_REST_AUTHOR), true);
+  assert.equal(isTrustedNotifier(HUMAN_AUTHOR), false);
+  assert.equal(isTrustedNotifier({ is_bot: false, login: 'app/github-actions' }), false);
+  assert.equal(isTrustedNotifier(null), false);
+});
+
+test('resolveWatchState uses initial SHA when empty, and selects latest by record createdAt (not issue updatedAt)', () => {
   assert.deepEqual(resolveWatchState([]), {
     lastSeenSha: INITIAL_UPSTREAM_SHA,
     openIssueNumber: null,
   });
 
-  const sha1 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  const sha2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
-  const sha3 = 'cccccccccccccccccccccccccccccccccccccccc';
+  const shaOld = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const shaNew = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
-  // closed issue に最新確認済み SHA があり、open issue は無い場合
-  const closedOnly = resolveWatchState([
+  // 回帰1: 古い closed Issue に人が後から普通の追記をしても、updatedAt に引きずられず最新通知の createdAt を選ぶ
+  const state = resolveWatchState([
     {
       number: 30,
       state: 'CLOSED',
       title: UPSTREAM_WATCH_TITLE,
-      body: `body\n<!-- upstream-seen: ${sha1} -->`,
-      comments: [{ body: `comment\n<!-- upstream-seen: ${sha2} -->` }],
-      updatedAt: '2026-12-02T05:00:00Z',
+      author: BOT_AUTHOR,
+      labels: WATCH_LABELS,
+      createdAt: '2026-12-01T03:23:00Z',
+      updatedAt: '2026-12-02T09:00:00Z', // 人の追記で updatedAt が最新になっている
+      body: `old notice\n<!-- upstream-seen: ${shaOld} -->`,
+      comments: [
+        {
+          author: HUMAN_AUTHOR,
+          createdAt: '2026-12-02T09:00:00Z',
+          body: 'あとで確認します',
+        },
+      ],
     },
-    {
-      number: 29,
-      state: 'OPEN',
-      title: 'Unrelated issue',
-      body: `<!-- upstream-seen: ${sha3} -->`,
-      comments: [],
-      updatedAt: '2026-12-02T06:00:00Z',
-    },
-  ]);
-  assert.deepEqual(closedOnly, { lastSeenSha: sha2, openIssueNumber: null });
-
-  // open issue がある場合はその番号を返す（重複起票しない）
-  const withOpen = resolveWatchState([
     {
       number: 31,
       state: 'OPEN',
       title: UPSTREAM_WATCH_TITLE,
-      body: `body\n<!-- upstream-seen: ${sha3} -->`,
+      author: BOT_AUTHOR,
+      labels: WATCH_LABELS,
+      createdAt: '2026-12-02T03:23:00Z',
+      updatedAt: '2026-12-02T03:23:00Z',
+      body: `new notice\n<!-- upstream-seen: ${shaNew} -->`,
       comments: [],
-      updatedAt: '2026-12-02T07:00:00Z',
-    },
-    {
-      number: 30,
-      state: 'CLOSED',
-      title: UPSTREAM_WATCH_TITLE,
-      body: `body\n<!-- upstream-seen: ${sha1} -->`,
-      comments: [],
-      updatedAt: '2026-12-02T05:00:00Z',
     },
   ]);
-  assert.deepEqual(withOpen, { lastSeenSha: sha3, openIssueNumber: 31 });
+  assert.deepEqual(state, { lastSeenSha: shaNew, openIssueNumber: 31 });
+});
+
+test('resolveWatchState ignores human comments containing upstream-seen markers and unlabeled same-title issues', () => {
+  const shaBot = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const shaSpoofed = 'cccccccccccccccccccccccccccccccccccccccc';
+
+  // 回帰2: 人のコメント内マーカーは無視する
+  // 回帰3: ラベルなし同名 Issue は状態復元・追記先の両方から除外する
+  const state = resolveWatchState([
+    {
+      number: 40,
+      state: 'CLOSED',
+      title: UPSTREAM_WATCH_TITLE,
+      author: BOT_AUTHOR,
+      labels: WATCH_LABELS,
+      createdAt: '2026-12-02T03:23:00Z',
+      body: `bot notice\n<!-- upstream-seen: ${shaBot} -->`,
+      comments: [
+        {
+          author: HUMAN_AUTHOR,
+          createdAt: '2026-12-02T05:00:00Z',
+          body: `human spoof\n<!-- upstream-seen: ${shaSpoofed} -->`,
+        },
+      ],
+    },
+    {
+      number: 41,
+      state: 'OPEN',
+      title: UPSTREAM_WATCH_TITLE,
+      author: BOT_AUTHOR,
+      labels: [], // ラベルなし同名 Issue
+      createdAt: '2026-12-02T06:00:00Z',
+      body: `unlabeled\n<!-- upstream-seen: ${shaSpoofed} -->`,
+      comments: [],
+    },
+    {
+      number: 42,
+      state: 'OPEN',
+      title: UPSTREAM_WATCH_TITLE,
+      author: HUMAN_AUTHOR,
+      labels: WATCH_LABELS, // 人間が立てた Issue
+      createdAt: '2026-12-02T07:00:00Z',
+      body: `human issue\n<!-- upstream-seen: ${shaSpoofed} -->`,
+      comments: [],
+    },
+  ]);
+  assert.deepEqual(state, { lastSeenSha: shaBot, openIssueNumber: null });
 });
 
 test('classifyUpstreamChange distinguishes unchanged, new-commits, and history-replaced', () => {
