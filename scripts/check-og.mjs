@@ -3,16 +3,13 @@
  * リンクプレビュー（OGP）が配信先で実際に出るかを、クローラーと同じ取り方で確かめる。
  *
  *   npm run check:og -- <URL> [URL...]
- *   npm run check:og -- --config html-share.config.yaml <URL> [URL...]
  *
  * 上流 minorun365/html-share（1.0）の scripts/check-og.mjs を Cloudflare 版へ選択移植したもの。
- * INSTANCE_DIR / SHARE_ORIGIN 依存を廃し、指定 URL のオリジンまたは html-share.config.yaml の
- * cloudflare.contentDomain（互換: aws.contentDomain）から robots.txt の検査対象を決める。
+ * OGP meta タグ（<head> 内・コメント除外・文字参照復号）と og:image の実在・サイズ検証に絞っている
+ * （robots.txt は検査しない）。
  */
-import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse as parseYaml } from 'yaml';
 
 /** クローラーを名乗って取る。UA で挙動が変わる経路を再現するため。 */
 export const CRAWLER_UA = 'Twitterbot/1.0';
@@ -22,87 +19,139 @@ export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 /** X / Slack / Teams でリンクプレビューを出すのに要る最低限のタグ。 */
 export const REQUIRED_TAGS = ['og:title', 'og:description', 'og:image', 'twitter:card'];
 
-async function fetchWithCrawler(url, { method = 'GET', fetchImpl = fetch, timeoutMs = TIMEOUT_MS } = {}) {
+const NAMED_ENTITIES = {
+  amp: '&',
+  quot: '"',
+  apos: "'",
+  lt: '<',
+  gt: '>',
+};
+
+export function decodeHtmlEntities(value) {
+  return String(value ?? '').replace(/&(?:#(\d+)|#x([0-9a-f]+)|(amp|quot|apos|lt|gt));/gi, (full, dec, hex, named) => {
+    if (named) return NAMED_ENTITIES[named.toLowerCase()] ?? full;
+    const code = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+    if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return full;
+    try {
+      return String.fromCodePoint(code);
+    } catch {
+      return full;
+    }
+  });
+}
+
+function extractHeadWithoutComments(html) {
+  const noComments = String(html ?? '').replace(/<!--[\s\S]*?-->/g, '');
+  const headMatch = noComments.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+  return headMatch ? headMatch[1] : '';
+}
+
+/** <head> 内の <meta property="og:x" content="y"> / <meta name="twitter:x" ...> を拾う（コメント除外・文字参照復号）。 */
+export function parseMetaTags(html) {
+  const head = extractHeadWithoutComments(html);
+  const tags = {};
+  const re = /<meta\b[^>]*>/gi;
+  for (const [tag] of head.matchAll(re)) {
+    const key = tag.match(/\b(?:property|name)\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase();
+    const rawValue = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i)?.[1];
+    if (key && rawValue !== undefined && !(key in tags)) {
+      tags[key] = decodeHtmlEntities(rawValue);
+    }
+  }
+  return tags;
+}
+
+async function withTimeoutFetch(url, { fetchImpl = fetch, timeoutMs = TIMEOUT_MS }, handler) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(new Error(`timeout after ${timeoutMs}ms`)), timeoutMs);
   try {
-    return await fetchImpl(url, {
-      method,
+    const res = await fetchImpl(url, {
+      method: 'GET',
       redirect: 'follow',
       headers: { 'user-agent': CRAWLER_UA, accept: '*/*' },
       signal: controller.signal,
     });
+    return await handler(res, controller);
   } finally {
     clearTimeout(timer);
   }
 }
 
-/**
- * html-share.config.yaml から配信面オリジン（https://<contentDomain>）を解決する。
- */
-export function resolveContentOriginFromConfig(configPath) {
-  const raw = readFileSync(configPath, 'utf8');
-  const parsed = parseYaml(raw);
-  const domain = parsed?.cloudflare?.contentDomain ?? parsed?.aws?.contentDomain;
-  if (typeof domain !== 'string' || !domain.trim()) {
-    throw new Error(`contentDomain が見つかりません: ${configPath}`);
+async function readStreamWithLimit(res, controller, maxBytes) {
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = await res.arrayBuffer();
+    return { bytes: buf.byteLength, exceeded: buf.byteLength > maxBytes };
   }
-  const trimmed = domain.trim();
-  if (/^https?:\/\//i.test(trimmed)) {
-    return new URL(trimmed).origin;
+  const reader = res.body.getReader();
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return { bytes: total, exceeded: false };
+      total += value.byteLength;
+      if (total > maxBytes) {
+        controller.abort(new Error(`image exceeds ${maxBytes} bytes`));
+        try {
+          await reader.cancel();
+        } catch {
+          // abort 済みのため無視
+        }
+        return { bytes: total, exceeded: true };
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // 解放済みのため無視
+    }
   }
-  return `https://${trimmed.replace(/\/+$/, '')}`;
-}
-
-/** <meta property="og:x" content="y"> と <meta name="twitter:x" ...> の両方を拾う。 */
-export function parseMetaTags(html) {
-  const tags = {};
-  const re = /<meta\b[^>]*>/gi;
-  for (const [tag] of String(html ?? '').matchAll(re)) {
-    const key = tag.match(/\b(?:property|name)\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase();
-    const value = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i)?.[1];
-    if (key && value !== undefined && !(key in tags)) tags[key] = value;
-  }
-  return tags;
 }
 
 /**
  * 1つの URL を検証する。戻り値は { url, ok, problems[], tags }。
- * problems が空なら、機械で確かめられる条件はすべて満たしている。
+ * problems が空なら、OGP meta と og:image の条件はすべて満たしている（robots.txt は検査しない）。
  */
 export async function checkOgUrl(
   url,
-  { fetchImpl = fetch, timeoutMs = TIMEOUT_MS, requireHttpsImage = true } = {},
+  { fetchImpl = fetch, timeoutMs = TIMEOUT_MS, requireHttpsImage = true, maxImageBytes = MAX_IMAGE_BYTES } = {},
 ) {
   const problems = [];
   let tags = {};
+  let html = '';
 
-  let res;
+  let pageFailed = false;
   try {
-    res = await fetchWithCrawler(url, { fetchImpl, timeoutMs });
+    await withTimeoutFetch(url, { fetchImpl, timeoutMs }, async (res, controller) => {
+      if (!res.ok) {
+        problems.push(`ページが ${res.status} を返します（クローラーは本文を読めません）`);
+        pageFailed = true;
+        controller.abort();
+        return;
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (!/text\/html/i.test(contentType)) {
+        problems.push(`Content-Type が ${contentType || '不明'} です（text/html が要ります）`);
+      }
+      html = await res.text();
+    });
   } catch (error) {
     return { url, ok: false, tags, problems: [`ページを取得できません: ${error.message}`] };
   }
 
-  if (!res.ok) {
-    problems.push(`ページが ${res.status} を返します（クローラーは本文を読めません）`);
+  if (pageFailed) {
     return { url, ok: false, tags, problems };
   }
 
-  const contentType = res.headers.get('content-type') || '';
-  if (!/text\/html/i.test(contentType)) {
-    problems.push(`Content-Type が ${contentType || '不明'} です（text/html が要ります）`);
-  }
-
-  const html = await res.text();
+  const head = extractHeadWithoutComments(html);
   tags = parseMetaTags(html);
 
   for (const key of REQUIRED_TAGS) {
     if (!tags[key]) problems.push(`${key} がありません`);
   }
 
-  const charsetAt = html.search(/<meta\b[^>]*charset/i);
-  const ogTitleAt = html.search(/<meta\b[^>]+og:title/i);
+  const charsetAt = head.search(/<meta\b[^>]*charset/i);
+  const ogTitleAt = head.search(/<meta\b[^>]+og:title/i);
   if (charsetAt >= 0 && ogTitleAt >= 0 && ogTitleAt < charsetAt) {
     problems.push('og:title が <meta charset> より前にあります（日本語が文字化けします）');
   }
@@ -114,19 +163,29 @@ export async function checkOgUrl(
       problems.push(`og:image が https の絶対URLではありません: ${image}`);
     } else {
       try {
-        const img = await fetchWithCrawler(image, { fetchImpl, timeoutMs });
-        const imgType = img.headers.get('content-type') || '';
-        if (!img.ok) {
-          problems.push(`og:image が ${img.status} を返します: ${image}`);
-        } else if (!/^image\//i.test(imgType)) {
-          problems.push(`og:image の Content-Type が ${imgType || '不明'} です: ${image}`);
-        } else {
-          const headerBytes = Number(img.headers.get('content-length') || 0);
-          const bytes = headerBytes > 0 ? headerBytes : (await img.arrayBuffer()).byteLength;
-          if (bytes > MAX_IMAGE_BYTES) {
-            problems.push(`og:image が 5MB を超えています（${bytes} バイト）`);
+        await withTimeoutFetch(image, { fetchImpl, timeoutMs }, async (img, controller) => {
+          const imgType = img.headers.get('content-type') || '';
+          if (!img.ok) {
+            problems.push(`og:image が ${img.status} を返します: ${image}`);
+            controller.abort();
+            return;
           }
-        }
+          if (!/^image\//i.test(imgType)) {
+            problems.push(`og:image の Content-Type が ${imgType || '不明'} です: ${image}`);
+            controller.abort();
+            return;
+          }
+          const headerBytes = Number(img.headers.get('content-length') || 0);
+          if (headerBytes > maxImageBytes) {
+            problems.push(`og:image が上限（${maxImageBytes} バイト）を超えています（${headerBytes} バイト）`);
+            controller.abort();
+            return;
+          }
+          const { bytes, exceeded } = await readStreamWithLimit(img, controller, maxImageBytes);
+          if (exceeded) {
+            problems.push(`og:image が上限（${maxImageBytes} バイト）を超えています（${bytes} バイト以上）`);
+          }
+        });
       } catch (error) {
         problems.push(`og:image を取得できません: ${error.message}`);
       }
@@ -136,53 +195,15 @@ export async function checkOgUrl(
   return { url, ok: problems.length === 0, tags, problems };
 }
 
-/** robots.txt がクローラーを締め出していないかをオリジン単位で検証する。 */
-export async function checkRobots(origin, { fetchImpl = fetch, timeoutMs = TIMEOUT_MS } = {}) {
-  const base = String(origin).replace(/\/+$/, '');
-  const url = `${base}/robots.txt`;
-  try {
-    const res = await fetchWithCrawler(url, { fetchImpl, timeoutMs });
-    if (res.status === 404) return { url, ok: true, problems: [] };
-    if (!res.ok) {
-      return { url, ok: false, problems: [`robots.txt が ${res.status} を返します（クローラーの解釈が不定になります）`] };
-    }
-    const type = res.headers.get('content-type') || '';
-    if (!/text\/plain/i.test(type)) {
-      return { url, ok: false, problems: [`robots.txt の Content-Type が ${type || '不明'} です（text/plain が要ります）`] };
-    }
-    const body = (await res.text()).replace(/\r\n?/g, '\n');
-    const blocksAll = /(^|\n)\s*user-agent\s*:\s*\*\s*(\n(?!\s*user-agent)[^\n]*)*?\n\s*disallow\s*:\s*\/\s*(\n|$)/i.test(body);
-    if (blocksAll) {
-      return { url, ok: false, problems: ['robots.txt が Disallow: / でクローラーを止めています'] };
-    }
-    return { url, ok: true, problems: [] };
-  } catch (error) {
-    return { url, ok: false, problems: [`robots.txt を取得できません: ${error.message}`] };
-  }
-}
-
 export function parseCliArgs(argv) {
-  let configPath = null;
   const urls = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--config' || arg === '-c') {
-      const next = argv[i + 1];
-      if (!next) throw new Error('--config には設定ファイルパスを指定してください');
-      configPath = next;
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith('--config=')) {
-      configPath = arg.slice('--config='.length);
-      continue;
-    }
+  for (const arg of argv) {
     if (arg.startsWith('-')) {
       throw new Error(`未対応のオプションです: ${arg}`);
     }
     urls.push(arg);
   }
-  return { configPath, urls };
+  return { urls };
 }
 
 async function main() {
@@ -194,33 +215,10 @@ async function main() {
     process.exit(1);
   }
 
-  const { configPath, urls } = parsed;
+  const { urls } = parsed;
   if (urls.length === 0) {
-    console.error('使い方: npm run check:og -- [--config html-share.config.yaml] <URL> [URL...]');
+    console.error('使い方: npm run check:og -- <URL> [URL...]（OGP meta と og:image を検証。robots.txt は検査しない）');
     process.exit(1);
-  }
-
-  const origins = new Set();
-  if (configPath) {
-    origins.add(resolveContentOriginFromConfig(path.resolve(configPath)));
-  } else {
-    for (const url of urls) {
-      try {
-        origins.add(new URL(url).origin);
-      } catch {
-        // 不正 URL は後段の checkOgUrl でエラー報告する
-      }
-    }
-  }
-
-  let robotsOk = true;
-  for (const origin of origins) {
-    const robots = await checkRobots(origin);
-    if (!robots.ok) {
-      robotsOk = false;
-      console.log(`\n⚠️  ${robots.url}`);
-      for (const problem of robots.problems) console.log(`    - ${problem}`);
-    }
   }
 
   let bad = 0;
@@ -235,8 +233,8 @@ async function main() {
     }
   }
 
-  console.log(`\n${bad === 0 ? '✅' : '❌'} ${urls.length} 件中 ${urls.length - bad} 件でプレビューが出ます\n`);
-  process.exit(bad === 0 && robotsOk ? 0 : 1);
+  console.log(`\n${bad === 0 ? '✅' : '❌'} ${urls.length} 件中 ${urls.length - bad} 件でプレビューが出ます（robots.txt は検査対象外）\n`);
+  process.exit(bad === 0 ? 0 : 1);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

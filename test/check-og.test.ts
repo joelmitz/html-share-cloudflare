@@ -1,87 +1,96 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
 import test from 'node:test';
 import {
   checkOgUrl,
-  checkRobots,
   CRAWLER_UA,
+  decodeHtmlEntities,
   parseCliArgs,
   parseMetaTags,
-  resolveContentOriginFromConfig,
 } from '../scripts/check-og.mjs';
 
-test('parseMetaTags extracts og:* and twitter:* case-insensitively regardless of attribute order', () => {
-  const html = `
+test('decodeHtmlEntities decodes named and numeric character references', () => {
+  assert.equal(decodeHtmlEntities('a&amp;b&quot;c&#39;d&lt;e&gt;f'), 'a&b"c\'d<e>f');
+  assert.equal(decodeHtmlEntities('&#x3042;&#12356;'), 'あい');
+});
+
+test('parseMetaTags reads only <head>, strips comments, and decodes character references', () => {
+  const html = `<!doctype html><html>
     <head>
       <meta charset="utf-8">
-      <meta property="OG:Title" content="テスト記事">
-      <meta content="説明文です" property="og:description">
+      <!-- <meta property="og:title" content="コメント内タイトル"> -->
+      <meta property="OG:Title" content="A &amp; B">
+      <meta content="説明文&#39;1&#39;" property="og:description">
+      <meta property="og:image" content="https://example.com/card.jpg?e=1&amp;s=token">
       <meta name="twitter:card" content="summary_large_image">
     </head>
-  `;
+    <body>
+      <meta property="og:title" content="body内の偽物">
+    </body>
+  </html>`;
   const tags = parseMetaTags(html);
-  assert.equal(tags['og:title'], 'テスト記事');
-  assert.equal(tags['og:description'], '説明文です');
+  assert.equal(tags['og:title'], 'A & B');
+  assert.equal(tags['og:description'], "説明文'1'");
+  assert.equal(tags['og:image'], 'https://example.com/card.jpg?e=1&s=token');
   assert.equal(tags['twitter:card'], 'summary_large_image');
+
+  const commentOnly = `<!doctype html><html><head>
+    <!--
+      <meta property="og:title" content="commented">
+      <meta property="og:description" content="commented">
+      <meta property="og:image" content="https://example.com/card.jpg">
+      <meta name="twitter:card" content="summary">
+    -->
+  </head><body></body></html>`;
+  assert.deepEqual(parseMetaTags(commentOnly), {});
 });
 
-test('resolveContentOriginFromConfig reads cloudflare.contentDomain and aws.contentDomain', () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'html-share-check-og-cfg-'));
-  try {
-    const cfFile = path.join(dir, 'cf.yaml');
-    writeFileSync(cfFile, 'cloudflare:\n  contentDomain: pub.share.example.com\n');
-    assert.equal(resolveContentOriginFromConfig(cfFile), 'https://pub.share.example.com');
-
-    const awsFile = path.join(dir, 'aws.yaml');
-    writeFileSync(awsFile, 'aws:\n  contentDomain: https://content.example.com/\n');
-    assert.equal(resolveContentOriginFromConfig(awsFile), 'https://content.example.com');
-
-    const missingFile = path.join(dir, 'missing.yaml');
-    writeFileSync(missingFile, 'ownerEmail: owner@example.com\n');
-    assert.throws(() => resolveContentOriginFromConfig(missingFile), /contentDomain/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('parseCliArgs parses --config and positional URLs', () => {
+test('parseCliArgs parses positional URLs and rejects unknown flags', () => {
   assert.deepEqual(
-    parseCliArgs(['--config', 'html-share.config.yaml', 'https://a.example/1', 'https://a.example/2']),
-    { configPath: 'html-share.config.yaml', urls: ['https://a.example/1', 'https://a.example/2'] },
-  );
-  assert.deepEqual(
-    parseCliArgs(['--config=custom.yaml', 'https://a.example/1']),
-    { configPath: 'custom.yaml', urls: ['https://a.example/1'] },
+    parseCliArgs(['https://a.example/1', 'https://a.example/2']),
+    { urls: ['https://a.example/1', 'https://a.example/2'] },
   );
   assert.throws(() => parseCliArgs(['--unknown']), /未対応のオプション/);
 });
 
-test('checkOgUrl and checkRobots validate pages, images, charset ordering, and robots.txt against a local fixture server', async () => {
+test('checkOgUrl validates entities, comments, charset order, slow body timeout, and streaming image cap on a local server', async () => {
   let lastUa = '';
   let baseUrl = '';
+  let streamedChunksSent = 0;
 
   const server = http.createServer((req, res) => {
     lastUa = String(req.headers['user-agent'] ?? '');
     const url = req.url || '/';
 
-    if (url === '/ok') {
+    if (url === '/ok-signed-image') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html><html><head>
         <meta charset="utf-8">
         <meta property="og:title" content="正常ページ">
         <meta property="og:description" content="プレビュー確認用">
-        <meta property="og:image" content="${baseUrl}/og/card.jpg">
+        <meta property="og:image" content="${baseUrl}/og/card.jpg?e=1&amp;s=token">
         <meta name="twitter:card" content="summary">
       </head><body>ok</body></html>`);
       return;
     }
 
-    if (url === '/og/card.jpg') {
+    if (url === '/og/card.jpg?e=1&s=token') {
       res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': '4' });
       res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      return;
+    }
+
+    if (url === '/comment-only') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head>
+        <meta charset="utf-8">
+        <!--
+          <meta property="og:title" content="コメント内">
+          <meta property="og:description" content="コメント内">
+          <meta property="og:image" content="${baseUrl}/og/card.jpg?e=1&amp;s=token">
+          <meta name="twitter:card" content="summary">
+        -->
+      </head><body></body></html>`);
       return;
     }
 
@@ -91,7 +100,7 @@ test('checkOgUrl and checkRobots validate pages, images, charset ordering, and r
         <meta property="og:title" content="文字化け危険">
         <meta charset="utf-8">
         <meta property="og:description" content="desc">
-        <meta property="og:image" content="${baseUrl}/og/card.jpg">
+        <meta property="og:image" content="${baseUrl}/og/card.jpg?e=1&amp;s=token">
         <meta name="twitter:card" content="summary">
       </head><body></body></html>`);
       return;
@@ -115,32 +124,49 @@ test('checkOgUrl and checkRobots validate pages, images, charset ordering, and r
       return;
     }
 
-    if (url === '/huge-image') {
+    if (url === '/slow-body') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.flushHeaders();
+      const timer = setTimeout(() => {
+        if (!res.destroyed) res.end('<!doctype html><html><head></head><body>late</body></html>');
+      }, 400);
+      req.on('close', () => clearTimeout(timer));
+      return;
+    }
+
+    if (url === '/chunked-huge-image') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html><html><head>
         <meta charset="utf-8">
-        <meta property="og:title" content="巨大画像">
+        <meta property="og:title" content="巨大分割画像">
         <meta property="og:description" content="desc">
-        <meta property="og:image" content="${baseUrl}/og/huge.jpg">
+        <meta property="og:image" content="${baseUrl}/og/chunked-huge.jpg">
         <meta name="twitter:card" content="summary">
       </head><body></body></html>`);
       return;
     }
 
-    if (url === '/og/huge.jpg') {
-      res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': String(6 * 1024 * 1024) });
-      res.end();
+    if (url === '/og/chunked-huge.jpg') {
+      // content-length なしで上限超えの分割応答を送る
+      res.writeHead(200, { 'content-type': 'image/jpeg' });
+      const chunk = Buffer.alloc(1024, 0xaa);
+      let count = 0;
+      const sendNext = () => {
+        if (res.destroyed || count >= 50) {
+          if (!res.destroyed) res.end();
+          return;
+        }
+        count += 1;
+        streamedChunksSent = count;
+        res.write(chunk);
+        setTimeout(sendNext, 2);
+      };
+      sendNext();
       return;
     }
 
-    if (url === '/robots.txt') {
-      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('User-agent: *\r\nDisallow: /\r\n');
-      return;
-    }
-
-    res.writeHead(404, { 'content-type': 'text/plain' });
-    res.end('Not Found');
+    res.writeHead(403, { 'content-type': 'text/plain' });
+    res.end('Forbidden');
   });
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -150,40 +176,48 @@ test('checkOgUrl and checkRobots validate pages, images, charset ordering, and r
 
   try {
     // 1. 既定では http:// の og:image を拒否（https 必須）
-    const nonHttps = await checkOgUrl(`${baseUrl}/ok`);
+    const nonHttps = await checkOgUrl(`${baseUrl}/ok-signed-image`);
     assert.equal(nonHttps.ok, false);
     assert.equal(lastUa, CRAWLER_UA);
     assert.ok(nonHttps.problems.some((p) => /https の絶対URL/.test(p)));
 
-    // 2. ローカルテスト用オプション（requireHttpsImage: false）で正常ページと画像実在を確認
-    const okResult = await checkOgUrl(`${baseUrl}/ok`, { requireHttpsImage: false });
+    // 2. &amp; 入り og:image が復号されて取得成功する
+    const okResult = await checkOgUrl(`${baseUrl}/ok-signed-image`, { requireHttpsImage: false });
     assert.equal(okResult.ok, true);
     assert.deepEqual(okResult.problems, []);
-    assert.equal(okResult.tags['og:title'], '正常ページ');
+    assert.equal(okResult.tags['og:image'], `${baseUrl}/og/card.jpg?e=1&s=token`);
 
-    // 3. og:title が <meta charset> より前の場合はエラー
+    // 3. コメント内にしか meta がないページは NG
+    const commentOnly = await checkOgUrl(`${baseUrl}/comment-only`, { requireHttpsImage: false });
+    assert.equal(commentOnly.ok, false);
+    assert.ok(commentOnly.problems.some((p) => /og:title がありません/.test(p)));
+
+    // 4. og:title が <meta charset> より前の場合は NG
     const beforeCharset = await checkOgUrl(`${baseUrl}/before-charset`, { requireHttpsImage: false });
     assert.equal(beforeCharset.ok, false);
     assert.ok(beforeCharset.problems.some((p) => /charset/.test(p)));
 
-    // 4. og:image が 403 を返す場合はエラー
+    // 5. og:image が 403 を返す場合は NG
     const missingImg = await checkOgUrl(`${baseUrl}/missing-image`, { requireHttpsImage: false });
     assert.equal(missingImg.ok, false);
     assert.ok(missingImg.problems.some((p) => /403/.test(p)));
 
-    // 5. 5MB 超の画像はエラー
-    const hugeImg = await checkOgUrl(`${baseUrl}/huge-image`, { requireHttpsImage: false });
-    assert.equal(hugeImg.ok, false);
-    assert.ok(hugeImg.problems.some((p) => /5MB/.test(p)));
+    // 6. ヘッダー先行・本文遅延で timeoutMs 以内にタイムアウト打ち切り
+    const t0 = Date.now();
+    const slow = await checkOgUrl(`${baseUrl}/slow-body`, { timeoutMs: 80 });
+    const elapsed = Date.now() - t0;
+    assert.equal(slow.ok, false);
+    assert.ok(elapsed < 300, `expected timeout < 300ms, got ${elapsed}ms`);
 
-    // 6. robots.txt の Disallow: /（CRLF 含む）を検知
-    const robots = await checkRobots(baseUrl);
-    assert.equal(robots.ok, false);
-    assert.ok(robots.problems.some((p) => /Disallow: \//.test(p)));
-
-    // 7. robots.txt が 404 の場合は許可扱い
-    const robots404 = await checkRobots(`${baseUrl}/nested-404`);
-    assert.equal(robots404.ok, true);
+    // 7. 長さ不明（chunked）で上限超過する画像は途中で打ち切る
+    streamedChunksSent = 0;
+    const huge = await checkOgUrl(`${baseUrl}/chunked-huge-image`, {
+      requireHttpsImage: false,
+      maxImageBytes: 4096,
+    });
+    assert.equal(huge.ok, false);
+    assert.ok(huge.problems.some((p) => /上限（4096 バイト）/.test(p)));
+    assert.ok(streamedChunksSent < 50, `expected stream abort before all 50 chunks, sent ${streamedChunksSent}`);
   } finally {
     server.close();
   }
