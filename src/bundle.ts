@@ -411,41 +411,36 @@ function readInlineHelper(file: string): string {
   return source;
 }
 
-function hasSelfCopyHandler(html: string): boolean {
-  // ボタン単位で data-copy-handled を明示しているページでは、未処理ボタンを残さないため注入を止めない
-  if (/\sdata-copy-handled(?:\s|=|>|\/)/i.test(html)) return false;
-  for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
-    const body = match[1];
-    if (
-      /querySelectorAll\s*\(\s*['"]\[data-copy\]/i.test(body)
-      && /addEventListener\s*\(\s*['"]click['"]/i.test(body)
-    ) {
-      return true;
-    }
-  }
-  return false;
+function injectCopyTracker(html: string): string {
+  // ページ側に自前の <script> があるときだけ、最初の <script> の直前で click 登録を観測する。
+  // <meta charset> より後ろに置くため、文字コード宣言（先頭1024バイト以内）を押し下げない。
+  if (!/<script\b/i.test(html)) return html;
+  const tracker = `<script>${readInlineHelper('copy-name-tracker.js')}</script>\n`;
+  return html.replace(/<script\b/i, (match) => `${tracker}${match}`);
 }
 
 function injectMobileHelpers(html: string): string {
   // 閲覧面は script-src が 'unsafe-inline' data: だけなので、相対パスのJSは読めない。
   // 表とカレンダーの畳み込みはAPIを呼ばない（connect-src 'none' のまま）ので、
   // 中身をインラインで埋め込む。
+  const hasCopy = /\sdata-copy\s*=/i.test(html);
+  const prepared = hasCopy ? injectCopyTracker(html) : html;
   let tag = ['mobile-tables.js', 'mobile-calendar.js', 'pull-to-refresh.js']
     .map((file) => `<script>${readInlineHelper(file)}</script>`)
     .join('\n');
   // 図の拡大は data-zoom の付いた図があるページにだけ埋め込む
-  const zoom = /\sdata-zoom[\s>=]/.test(html)
+  const zoom = /\sdata-zoom[\s>=]/.test(prepared)
     ? `\n<script>${readInlineHelper('fig-zoom.js')}</script>`
     : '';
   // フォルダ名コピー補助は data-copy 属性があるページに埋め込む。
-  // ページ全体で [data-copy] に click ハンドラーを登録済みの既存ページは二重登録を避け、
-  // ボタン単位の除外は data-copy-handled / onclick で copy-name.js 側がスキップする。
-  const copy = /\sdata-copy\s*=/i.test(html) && !hasSelfCopyHandler(html)
+  // 自前 click リスナー登録済みボタンや data-copy-handled / onclick 付きボタンは
+  // copy-name-tracker.js と copy-name.js が要素単位でスキップし、未処理ボタンだけを対象にする。
+  const copy = hasCopy
     ? `\n<script>${readInlineHelper('copy-name.js')}</script>`
     : '';
   tag += zoom + copy;
-  if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${tag}\n</body>`);
-  return `${html}\n${tag}\n`;
+  if (/<\/body>/i.test(prepared)) return prepared.replace(/<\/body>/i, `${tag}\n</body>`);
+  return `${prepared}\n${tag}\n`;
 }
 
 function pagePath(config: HtmlShareConfig, page: PageConfig): string {

@@ -7,6 +7,7 @@ import vm from 'node:vm';
 import { bundleHtml } from '../src/bundle.js';
 
 const COPY_NAME_JS = readFileSync(path.resolve('web/copy-name.js'), 'utf8');
+const COPY_TRACKER_JS = readFileSync(path.resolve('web/copy-name-tracker.js'), 'utf8');
 
 interface MockTextarea {
   value: string;
@@ -25,42 +26,71 @@ interface MockBody {
 }
 
 interface MockButtonSpec {
+  id?: string;
   copyValue?: string | null;
   label?: string;
   attributes?: Record<string, string>;
   onclick?: (() => void) | null;
 }
 
-function createButton(spec: MockButtonSpec = {}) {
-  const listeners: (() => void)[] = [];
-  const attrs: Record<string, string> = { ...(spec.attributes ?? {}) };
-  if (spec.copyValue !== null) {
-    attrs['data-copy'] = spec.copyValue === undefined ? 'project-folder' : spec.copyValue;
+class MockEventTarget {
+  private _listeners = new Map<string, (() => void)[]>();
+
+  addEventListener(event: string, fn: () => void) {
+    const list = this._listeners.get(event) ?? [];
+    list.push(fn);
+    this._listeners.set(event, list);
   }
-  const button = {
-    textContent: spec.label ?? 'フォルダ名をコピー',
-    dataset: {} as Record<string, string>,
-    onclick: spec.onclick ?? null,
-    getAttribute: (name: string) => (Object.hasOwn(attrs, name) ? attrs[name] : null),
-    hasAttribute: (name: string) => Object.hasOwn(attrs, name),
-    addEventListener: (event: string, fn: () => void) => {
-      if (event === 'click') listeners.push(fn);
-    },
-    clickCount: () => listeners.length,
-    triggerClick: () => {
-      for (const fn of listeners) fn();
-    },
-  };
-  return button;
+
+  clickCount(): number {
+    return (this._listeners.get('click') ?? []).length;
+  }
+
+  triggerClick() {
+    for (const fn of this._listeners.get('click') ?? []) fn();
+  }
+}
+
+class MockElement extends MockEventTarget {
+  id: string;
+  textContent: string;
+  dataset: Record<string, string> = {};
+  onclick: (() => void) | null;
+  private _attrs: Record<string, string>;
+
+  constructor(spec: MockButtonSpec = {}) {
+    super();
+    this.id = spec.id ?? '';
+    this.textContent = spec.label ?? 'フォルダ名をコピー';
+    this.onclick = spec.onclick ?? null;
+    this._attrs = { ...(spec.attributes ?? {}) };
+    if (spec.copyValue !== null) {
+      this._attrs['data-copy'] = spec.copyValue === undefined ? 'project-folder' : spec.copyValue;
+    }
+  }
+
+  getAttribute(name: string): string | null {
+    return Object.hasOwn(this._attrs, name) ? this._attrs[name] : null;
+  }
+
+  hasAttribute(name: string): boolean {
+    return Object.hasOwn(this._attrs, name);
+  }
 }
 
 function createHarness(options: {
   copyValue?: string | null;
   buttons?: MockButtonSpec[];
+  extraElements?: MockButtonSpec[];
+  useTracker?: boolean;
+  pageScript?: string;
   clipboardWrite?: ((text: string) => Promise<void>) | null;
   execCommand?: ((cmd: string) => boolean) | null;
 }) {
-  const buttons = (options.buttons ?? [{ copyValue: options.copyValue }]).map((spec) => createButton(spec));
+  const buttons = (options.buttons ?? [{ copyValue: options.copyValue }]).map((spec) => new MockElement(spec));
+  const extras = (options.extraElements ?? []).map((spec) => new MockElement({ copyValue: null, ...spec }));
+  const allElements = [...buttons, ...extras];
+
   const body: MockBody = {
     children: [],
     appendChild(el) {
@@ -78,7 +108,8 @@ function createHarness(options: {
   const createdTextareas: MockTextarea[] = [];
   const document = {
     body,
-    querySelectorAll: (selector: string) => (selector === '[data-copy]' ? buttons : []),
+    querySelectorAll: (selector: string) => (selector === '[data-copy]' ? buttons.filter((b) => b.hasAttribute('data-copy')) : []),
+    getElementById: (id: string) => allElements.find((el) => el.id === id) ?? null,
     createElement: (tag: string) => {
       assert.equal(tag, 'textarea');
       const ta: MockTextarea = {
@@ -109,6 +140,7 @@ function createHarness(options: {
   const cleared: number[] = [];
 
   const context = vm.createContext({
+    EventTarget: MockEventTarget,
     document,
     navigator: options.clipboardWrite === null
       ? {}
@@ -126,8 +158,15 @@ function createHarness(options: {
       cleared.push(id);
       timers.delete(id);
     },
+    __pageCalls: [] as string[],
   });
 
+  if (options.useTracker) {
+    vm.runInContext(COPY_TRACKER_JS, context);
+  }
+  if (options.pageScript) {
+    vm.runInContext(options.pageScript, context);
+  }
   const runScript = () => vm.runInContext(COPY_NAME_JS, context);
   runScript();
 
@@ -142,56 +181,175 @@ function createHarness(options: {
       entry.fn();
     }
   };
-  return { button, buttons, body, createdTextareas, timers, cleared, click, flushTimers, runScript };
+  return {
+    button,
+    buttons,
+    extras,
+    body,
+    createdTextareas,
+    timers,
+    cleared,
+    pageCalls: context.__pageCalls as string[],
+    click,
+    flushTimers,
+    runScript,
+    runInContext: (code: string) => vm.runInContext(code, context),
+  };
 }
 
-test('bundleHtml detects data-copy across valid HTML forms (standard, spaces, uppercase)', () => {
+test('bundleHtml detects data-copy across valid HTML forms (standard, spaces, uppercase) and injects tracker before page scripts', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'html-share-copy-forms-'));
   const resolvedRoot = realpathSync(root);
 
   const cases = [
-    ['ordinary.html', '<button data-copy="my-dir">コピー</button>', true],
-    ['spaces.html', '<button data-copy = "my-dir">コピー</button>', true],
-    ['uppercase.html', '<button DATA-COPY="my-dir">コピー</button>', true],
-    ['without-copy.html', '<p>plain</p>', false],
+    ['ordinary.html', '<button data-copy="my-dir">コピー</button>', true, false],
+    ['spaces.html', '<button data-copy = "my-dir">コピー</button>', true, false],
+    ['uppercase.html', '<button DATA-COPY="my-dir">コピー</button>', true, false],
+    ['without-copy.html', '<p>plain</p><script>console.log(1)</script>', false, false],
+    ['with-script.html', '<button data-copy="my-dir">コピー</button><script>console.log(1)</script>', true, true],
   ] as const;
 
-  for (const [name, snippet, shouldInject] of cases) {
+  for (const [name, snippet, shouldInjectCopy, shouldInjectTracker] of cases) {
     const file = path.join(root, name);
-    writeFileSync(file, `<!doctype html><html><body>${snippet}</body></html>`);
+    writeFileSync(file, `<!doctype html><html><head><meta charset="utf-8"></head><body>${snippet}</body></html>`);
     const bundled = bundleHtml(file, [resolvedRoot], 1024);
-    if (shouldInject) assert.match(bundled, /コピーできませんでした/, `${name} should inject copy-name.js`);
+    if (shouldInjectCopy) assert.match(bundled, /コピーできませんでした/, `${name} should inject copy-name.js`);
     else assert.doesNotMatch(bundled, /コピーできませんでした/, `${name} should not inject copy-name.js`);
+
+    if (shouldInjectTracker) {
+      assert.match(bundled, /EventTarget\.prototype\.addEventListener = function/, `${name} should inject copy-name-tracker.js`);
+      assert.ok(
+        bundled.indexOf('EventTarget.prototype.addEventListener = function') < bundled.indexOf('console.log(1)'),
+        `${name} should inject tracker before the first page script`,
+      );
+    } else {
+      assert.doesNotMatch(bundled, /EventTarget\.prototype\.addEventListener = function/, `${name} should not inject tracker`);
+    }
   }
 });
 
-test('bundleHtml distinguishes query-only, partially handled, and fully self-handled pages', () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'html-share-copy-handlers-'));
+test('bundleHtml always injects helper for unrelated click and unmarked partial handlers so no button is left unhandled', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'html-share-copy-edge-'));
   const resolvedRoot = realpathSync(root);
 
-  // 列挙のみ（click ハンドラー登録なし）→ 注入する
-  const queryOnly = path.join(root, 'query-only.html');
+  // (a) [data-copy] を数え、別のヘルプボタンにだけ click を登録する HTML
+  const unrelatedClick = path.join(root, 'unrelated-click.html');
   writeFileSync(
-    queryOnly,
-    '<!doctype html><html><body><button data-copy="dir-a">コピー</button><script>const n = document.querySelectorAll(\'[data-copy]\').length; console.log(n);</script></body></html>',
+    unrelatedClick,
+    '<!doctype html><html><body><button data-copy="dir-a">コピー</button><button id="help">ヘルプ</button><script>const n = document.querySelectorAll(\'[data-copy]\').length; document.getElementById(\'help\').addEventListener(\'click\', () => console.log(n));</script></body></html>',
   );
-  assert.match(bundleHtml(queryOnly, [resolvedRoot], 1024), /コピーできませんでした/);
+  const bundledUnrelated = bundleHtml(unrelatedClick, [resolvedRoot], 1024);
+  assert.match(bundledUnrelated, /html-share\.copy-tracker/);
+  assert.match(bundledUnrelated, /コピーできませんでした/);
 
-  // 一部処理済み（data-copy-handled で明示されたボタンと未処理ボタンが混在）→ 注入し、未処理ボタンを残さない
-  const mixed = path.join(root, 'mixed.html');
+  // (b) 無印の2ボタンのうち1個だけに click を登録する HTML
+  const unmarkedPartial = path.join(root, 'unmarked-partial.html');
   writeFileSync(
-    mixed,
-    '<!doctype html><html><body><button data-copy="dir-a" data-copy-handled>A</button><button data-copy="dir-b">B</button><script>document.querySelectorAll(\'[data-copy]\')[0].addEventListener(\'click\', () => {});</script></body></html>',
+    unmarkedPartial,
+    '<!doctype html><html><body><button data-copy="dir-a">A</button><button data-copy="dir-b">B</button><script>document.querySelectorAll(\'[data-copy]\')[0].addEventListener(\'click\', () => {});</script></body></html>',
   );
-  assert.match(bundleHtml(mixed, [resolvedRoot], 1024), /コピーできませんでした/);
+  const bundledPartial = bundleHtml(unmarkedPartial, [resolvedRoot], 1024);
+  assert.match(bundledPartial, /html-share\.copy-tracker/);
+  assert.match(bundledPartial, /コピーできませんでした/);
+});
 
-  // 実際に全ボタンへ click ハンドラーを登録する既存ページ → 二重登録を避けて注入しない
-  const selfHandled = path.join(root, 'self-handled.html');
-  writeFileSync(
-    selfHandled,
-    '<!doctype html><html><body><button data-copy="dir-a">コピー</button><script>document.querySelectorAll(\'[data-copy]\').forEach((b) => b.addEventListener(\'click\', () => {}));</script></body></html>',
-  );
-  assert.doesNotMatch(bundleHtml(selfHandled, [resolvedRoot], 1024), /コピーできませんでした/);
+test('runtime tracker binds copy button when page script only registers click on an unrelated button', () => {
+  const harness = createHarness({
+    useTracker: true,
+    buttons: [{ copyValue: 'dir-a', label: 'コピー' }],
+    extraElements: [{ id: 'help', label: 'ヘルプ' }],
+    pageScript: `
+      const count = document.querySelectorAll('[data-copy]').length;
+      document.getElementById('help').addEventListener('click', () => {
+        __pageCalls.push('help:' + count);
+      });
+    `,
+    clipboardWrite: null,
+    execCommand: () => true,
+  });
+
+  assert.equal(harness.buttons[0].clickCount(), 1);
+  harness.extras[0].triggerClick();
+  assert.deepEqual(harness.pageCalls, ['help:1']);
+
+  harness.buttons[0].triggerClick();
+  assert.equal(harness.buttons[0].textContent, 'コピーしました');
+  assert.equal(harness.buttons[0].dataset.copyState, 'copied');
+});
+
+test('runtime tracker avoids double registration on unmarked button[0] while binding unhandled button[1]', () => {
+  const harness = createHarness({
+    useTracker: true,
+    buttons: [
+      { copyValue: 'dir-a', label: 'A' },
+      { copyValue: 'dir-b', label: 'B' },
+    ],
+    pageScript: `
+      const btns = document.querySelectorAll('[data-copy]');
+      btns[0].addEventListener('click', () => {
+        __pageCalls.push('custom-a');
+        btns[0].textContent = '独自処理';
+      });
+    `,
+    clipboardWrite: null,
+    execCommand: () => true,
+  });
+
+  assert.equal(harness.buttons[0].clickCount(), 1);
+  assert.equal(harness.buttons[1].clickCount(), 1);
+
+  harness.buttons[0].triggerClick();
+  assert.deepEqual(harness.pageCalls, ['custom-a']);
+  assert.equal(harness.buttons[0].textContent, '独自処理');
+  assert.equal(harness.buttons[0].dataset.copyState, undefined);
+
+  harness.buttons[1].triggerClick();
+  assert.equal(harness.buttons[1].textContent, 'コピーしました');
+  assert.equal(harness.buttons[1].dataset.copyState, 'copied');
+});
+
+test('runtime tracker avoids double registration on fully self-handled legacy pages and deferred handlers', () => {
+  const legacy = createHarness({
+    useTracker: true,
+    buttons: [
+      { copyValue: 'dir-a', label: 'A' },
+      { copyValue: 'dir-b', label: 'B' },
+    ],
+    pageScript: `
+      document.querySelectorAll('[data-copy]').forEach((b) => {
+        b.addEventListener('click', () => {
+          __pageCalls.push('legacy:' + b.getAttribute('data-copy'));
+        });
+      });
+    `,
+    clipboardWrite: null,
+    execCommand: () => true,
+  });
+
+  assert.equal(legacy.buttons[0].clickCount(), 1);
+  assert.equal(legacy.buttons[1].clickCount(), 1);
+  legacy.buttons[0].triggerClick();
+  legacy.buttons[1].triggerClick();
+  assert.deepEqual(legacy.pageCalls, ['legacy:dir-a', 'legacy:dir-b']);
+  assert.equal(legacy.buttons[0].dataset.copyState, undefined);
+  assert.equal(legacy.buttons[1].dataset.copyState, undefined);
+
+  // DOMContentLoaded 等で copy-name.js 実行後に自前ハンドラーが追加された場合も二重実行しない
+  const deferred = createHarness({
+    useTracker: true,
+    buttons: [{ copyValue: 'dir-late', label: 'LATE' }],
+    clipboardWrite: null,
+    execCommand: () => true,
+  });
+  deferred.runInContext(`
+    document.querySelectorAll('[data-copy]')[0].addEventListener('click', () => {
+      __pageCalls.push('late-custom');
+    });
+  `);
+  deferred.buttons[0].triggerClick();
+  assert.deepEqual(deferred.pageCalls, ['late-custom']);
+  assert.equal(deferred.buttons[0].textContent, 'LATE');
+  assert.equal(deferred.buttons[0].dataset.copyState, undefined);
 });
 
 test('copy-name.js skips buttons marked with data-copy-handled or onclick and binds remaining buttons once', () => {
@@ -205,7 +363,6 @@ test('copy-name.js skips buttons marked with data-copy-handled or onclick and bi
     execCommand: () => true,
   });
 
-  // 再実行しても二重登録されない
   harness.runScript();
 
   assert.equal(harness.buttons[0].clickCount(), 0);
@@ -217,8 +374,9 @@ test('copy-name.js skips buttons marked with data-copy-handled or onclick and bi
   assert.equal(harness.buttons[2].dataset.copyState, 'copied');
 });
 
-test('copy-name.js contains no literal closing script or body tags', () => {
+test('copy-name scripts contain no literal closing script or body tags', () => {
   assert.doesNotMatch(COPY_NAME_JS, /<\/(script|body)/i);
+  assert.doesNotMatch(COPY_TRACKER_JS, /<\/(script|body)/i);
 });
 
 test('copy-name.js shows success when navigator.clipboard.writeText resolves and restores label after 1600ms', async () => {

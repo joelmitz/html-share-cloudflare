@@ -8,9 +8,19 @@
 // ⚠️ このファイルは src/bundle.ts が body 閉じタグの直前へインライン埋め込みする。
 //    ここに body・script の閉じタグを文字どおり書かないこと。
 (() => {
+  const tracker = globalThis[Symbol.for('html-share.copy-tracker')];
+  const bound = tracker && tracker.bound;
+  const addClickListener = (el, fn) => {
+    if (tracker && typeof tracker.orig === 'function') {
+      tracker.orig.call(el, 'click', fn);
+    } else {
+      el.addEventListener('click', fn);
+    }
+  };
   document.querySelectorAll('[data-copy]').forEach((b) => {
     if (
       b.dataset.mbCopyBound === '1'
+      || (bound && bound.has(b))
       || b.hasAttribute('data-copy-handled')
       || b.hasAttribute('onclick')
       || typeof b.onclick === 'function'
@@ -50,7 +60,8 @@
       if (ok) done();
       else fail();
     };
-    b.addEventListener('click', () => {
+    addClickListener(b, () => {
+      if (bound && bound.has(b)) return;
       const p = b.getAttribute('data-copy');
       if (p === null) {
         fail();
