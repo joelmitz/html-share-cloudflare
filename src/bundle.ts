@@ -411,36 +411,25 @@ function readInlineHelper(file: string): string {
   return source;
 }
 
-function injectCopyTracker(html: string): string {
-  // ページ側に自前の <script> があるときだけ、最初の <script> の直前で click 登録を観測する。
-  // <meta charset> より後ろに置くため、文字コード宣言（先頭1024バイト以内）を押し下げない。
-  if (!/<script\b/i.test(html)) return html;
-  const tracker = `<script>${readInlineHelper('copy-name-tracker.js')}</script>\n`;
-  return html.replace(/<script\b/i, (match) => `${tracker}${match}`);
-}
-
 function injectMobileHelpers(html: string): string {
   // 閲覧面は script-src が 'unsafe-inline' data: だけなので、相対パスのJSは読めない。
   // 表とカレンダーの畳み込みはAPIを呼ばない（connect-src 'none' のまま）ので、
   // 中身をインラインで埋め込む。
-  const hasCopy = /\sdata-copy\s*=/i.test(html);
-  const prepared = hasCopy ? injectCopyTracker(html) : html;
   let tag = ['mobile-tables.js', 'mobile-calendar.js', 'pull-to-refresh.js']
     .map((file) => `<script>${readInlineHelper(file)}</script>`)
     .join('\n');
   // 図の拡大は data-zoom の付いた図があるページにだけ埋め込む
-  const zoom = /\sdata-zoom[\s>=]/.test(prepared)
+  const zoom = /\sdata-zoom[\s>=]/.test(html)
     ? `\n<script>${readInlineHelper('fig-zoom.js')}</script>`
     : '';
-  // フォルダ名コピー補助は data-copy 属性があるページに埋め込む。
-  // 自前 click リスナー登録済みボタンや data-copy-handled / onclick 付きボタンは
-  // copy-name-tracker.js と copy-name.js が要素単位でスキップし、未処理ボタンだけを対象にする。
-  const copy = hasCopy
+  // フォルダ名コピー補助は data-copy 属性があるページに1回だけ埋め込む。
+  // 自前でクリック処理を持つ要素は data-copy-handled 属性で除外する（スクリプト内容の推定はしない）。
+  const copy = /\sdata-copy\s*=/i.test(html)
     ? `\n<script>${readInlineHelper('copy-name.js')}</script>`
     : '';
   tag += zoom + copy;
-  if (/<\/body>/i.test(prepared)) return prepared.replace(/<\/body>/i, `${tag}\n</body>`);
-  return `${prepared}\n${tag}\n`;
+  if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${tag}\n</body>`);
+  return `${html}\n${tag}\n`;
 }
 
 function pagePath(config: HtmlShareConfig, page: PageConfig): string {
