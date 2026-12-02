@@ -94,6 +94,34 @@ test('checkOgUrl validates entities, comments, charset order, slow body timeout,
       return;
     }
 
+    if (url === '/script-template-only') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head>
+        <meta charset="utf-8">
+        <script>
+          const tpl = \`
+            <meta property="og:title" content="script内">
+            <meta property="og:description" content="script内">
+            <meta property="og:image" content="${baseUrl}/og/card.jpg?e=1&amp;s=token">
+            <meta name="twitter:card" content="summary">
+          \`;
+        </script>
+      </head><body></body></html>`);
+      return;
+    }
+
+    if (url === '/data-prefixed-attrs') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><head>
+        <meta charset="utf-8">
+        <meta data-property="og:title" data-content="偽タイトル">
+        <meta data-property="og:description" data-content="偽説明">
+        <meta data-property="og:image" data-content="${baseUrl}/og/card.jpg?e=1&amp;s=token">
+        <meta data-name="twitter:card" data-content="summary">
+      </head><body></body></html>`);
+      return;
+    }
+
     if (url === '/before-charset') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html><html><head>
@@ -191,6 +219,16 @@ test('checkOgUrl validates entities, comments, charset order, slow body timeout,
     const commentOnly = await checkOgUrl(`${baseUrl}/comment-only`, { requireHttpsImage: false });
     assert.equal(commentOnly.ok, false);
     assert.ok(commentOnly.problems.some((p) => /og:title がありません/.test(p)));
+
+    // 3b. <head> 内 <script> のテンプレート文字列にしか meta がないページは NG
+    const scriptOnly = await checkOgUrl(`${baseUrl}/script-template-only`, { requireHttpsImage: false });
+    assert.equal(scriptOnly.ok, false);
+    assert.ok(scriptOnly.problems.some((p) => /og:title がありません/.test(p)));
+
+    // 3c. data-property / data-name / data-content のみのページは NG
+    const dataPrefixed = await checkOgUrl(`${baseUrl}/data-prefixed-attrs`, { requireHttpsImage: false });
+    assert.equal(dataPrefixed.ok, false);
+    assert.ok(dataPrefixed.problems.some((p) => /og:title がありません/.test(p)));
 
     // 4. og:title が <meta charset> より前の場合は NG
     const beforeCharset = await checkOgUrl(`${baseUrl}/before-charset`, { requireHttpsImage: false });

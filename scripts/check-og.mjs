@@ -43,17 +43,20 @@ export function decodeHtmlEntities(value) {
 function extractHeadWithoutComments(html) {
   const noComments = String(html ?? '').replace(/<!--[\s\S]*?-->/g, '');
   const headMatch = noComments.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
-  return headMatch ? headMatch[1] : '';
+  if (!headMatch) return '';
+  return headMatch[1]
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
 }
 
-/** <head> 内の <meta property="og:x" content="y"> / <meta name="twitter:x" ...> を拾う（コメント除外・文字参照復号）。 */
+/** <head> 内の <meta property="og:x" content="y"> / <meta name="twitter:x" ...> を拾う（コメント・script/style 除外・文字参照復号）。 */
 export function parseMetaTags(html) {
   const head = extractHeadWithoutComments(html);
   const tags = {};
   const re = /<meta\b[^>]*>/gi;
   for (const [tag] of head.matchAll(re)) {
-    const key = tag.match(/\b(?:property|name)\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase();
-    const rawValue = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i)?.[1];
+    const key = tag.match(/\s(?:property|name)\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase();
+    const rawValue = tag.match(/\scontent\s*=\s*["']([^"']*)["']/i)?.[1];
     if (key && rawValue !== undefined && !(key in tags)) {
       tags[key] = decodeHtmlEntities(rawValue);
     }
@@ -150,8 +153,8 @@ export async function checkOgUrl(
     if (!tags[key]) problems.push(`${key} がありません`);
   }
 
-  const charsetAt = head.search(/<meta\b[^>]*charset/i);
-  const ogTitleAt = head.search(/<meta\b[^>]+og:title/i);
+  const charsetAt = head.search(/<meta\b[^>]*\scharset\s*=/i);
+  const ogTitleAt = head.search(/<meta\b[^>]*\s(?:property|name)\s*=\s*["']og:title["']/i);
   if (charsetAt >= 0 && ogTitleAt >= 0 && ogTitleAt < charsetAt) {
     problems.push('og:title が <meta charset> より前にあります（日本語が文字化けします）');
   }
@@ -233,7 +236,7 @@ async function main() {
     }
   }
 
-  console.log(`\n${bad === 0 ? '✅' : '❌'} ${urls.length} 件中 ${urls.length - bad} 件でプレビューが出ます（robots.txt は検査対象外）\n`);
+  console.log(`\n${bad === 0 ? '✅' : '❌'} ${urls.length} 件中 ${urls.length - bad} 件で OGP タグ・画像の検査に合格（robots.txt は検査対象外）\n`);
   process.exit(bad === 0 ? 0 : 1);
 }
 
