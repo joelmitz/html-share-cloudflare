@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+/**
+ * 上流 minorun365/html-share の main を読み取り専用で監視し、
+ * 新コミットまたは履歴置き換えを検知したときだけ Issue で通知する。
+ *
+ * fork のブランチ・タグ・ファイルへは一切書き込まない。
+ * 確認済み SHA は通知 Issue（open / closed）の本文・コメント末尾にある
+ * `<!-- upstream-seen: <40桁SHA> -->` マーカーから取得し、未通知時は既定の初期 SHA を使う。
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const UPSTREAM_REPO = 'minorun365/html-share';
+export const UPSTREAM_BRANCH = 'main';
+export const UPSTREAM_WATCH_TITLE = '[upstream-watch] 上流 minorun365/html-share の更新検知';
+export const INITIAL_UPSTREAM_SHA = 'b9b5dea01ffb7d159007ca0a7cb4bd446cbcd3d2';
+
+const SEEN_RE = /<!--\s*upstream-seen:\s*([0-9a-f]{40})\s*-->/gi;
+
+export function extractSeenSha(text) {
+  let last = null;
+  for (const match of String(text ?? '').matchAll(SEEN_RE)) {
+    last = match[1].toLowerCase();
+  }
+  return last;
+}
+
+/**
+ * 通知 Issue 一覧（open / closed 両方）から、最新の確認済み SHA と既存の open Issue 番号を取り出す。
+ */
+export function resolveWatchState(issues, initialSha = INITIAL_UPSTREAM_SHA) {
+  const matching = (issues ?? [])
+    .filter((issue) => issue && issue.title === UPSTREAM_WATCH_TITLE)
+    .sort((a, b) => String(b.updatedAt ?? '').localeCompare(String(a.updatedAt ?? '')));
+
+  const openIssue = matching.find((issue) => String(issue.state ?? '').toUpperCase() === 'OPEN');
+  const openIssueNumber = openIssue ? Number(openIssue.number) : null;
+
+  let lastSeenSha = null;
+  for (const issue of matching) {
+    const comments = Array.isArray(issue.comments) ? [...issue.comments].reverse() : [];
+    for (const comment of comments) {
+      const sha = extractSeenSha(comment?.body);
+      if (sha) {
+        lastSeenSha = sha;
+        break;
+      }
+    }
+    if (lastSeenSha) break;
+    const sha = extractSeenSha(issue.body);
+    if (sha) {
+      lastSeenSha = sha;
+      break;
+    }
+  }
+
+  return {
+    lastSeenSha: lastSeenSha ?? initialSha.toLowerCase(),
+    openIssueNumber,
+  };
+}
+
+/**
+ * ローカルに fetch 済みの上流 git リポジトリで、lastSeenSha と upstreamHeadSha の関係を判定する。
+ */
+export function classifyUpstreamChange(repoDir, lastSeenSha, upstreamHeadSha) {
+  const prev = lastSeenSha.toLowerCase();
+  const head = upstreamHeadSha.toLowerCase();
+  if (prev === head) {
+    return { kind: 'unchanged' };
+  }
+
+  const ancestor = spawnSync('git', ['-C', repoDir, 'merge-base', '--is-ancestor', prev, head], {
+    encoding: 'utf8',
+  });
+  if (ancestor.status === 0) {
+    const countText = execFileSync('git', ['-C', repoDir, 'rev-list', '--count', `${prev}..${head}`], {
+      encoding: 'utf8',
+    }).trim();
+    const logText = execFileSync('git', ['-C', repoDir, 'log', '--oneline', '-n', '20', `${prev}..${head}`], {
+      encoding: 'utf8',
+    }).trim();
+    return {
+      kind: 'new-commits',
+      count: Number(countText),
+      commits: logText ? logText.split('\n') : [],
+    };
+  }
+
+  const headLine = execFileSync('git', ['-C', repoDir, 'log', '-1', '--oneline', head], {
+    encoding: 'utf8',
+  }).trim();
+  return {
+    kind: 'history-replaced',
+    headLine,
+  };
+}
+
+export function formatNotificationBody({
+  change,
+  lastSeenSha,
+  upstreamHeadSha,
+  upstreamRepo = UPSTREAM_REPO,
+  runUrl = '',
+}) {
+  const prevShort = lastSeenSha.slice(0, 7);
+  const headShort = upstreamHeadSha.slice(0, 7);
+  const lines = [];
+
+  if (change.kind === 'new-commits') {
+    lines.push(`上流 \`${upstreamRepo}\` の \`${UPSTREAM_BRANCH}\` に **新コミット ${change.count} 件** を検知しました。`);
+    lines.push('');
+    lines.push(`- 前回確認 SHA: \`${lastSeenSha}\``);
+    lines.push(`- 最新上流 SHA: \`${upstreamHeadSha}\``);
+    lines.push(`- 差分比較: https://github.com/${upstreamRepo}/compare/${prevShort}...${headShort}`);
+    if (change.commits.length > 0) {
+      lines.push('');
+      lines.push('### 新コミット（最大 20 件）');
+      lines.push('```text');
+      lines.push(...change.commits);
+      lines.push('```');
+    }
+  } else {
+    lines.push(`上流 \`${upstreamRepo}\` の \`${UPSTREAM_BRANCH}\` で **履歴置き換え（前回確認 SHA が祖先ではない状態）** を検知しました。`);
+    lines.push('');
+    lines.push(`- 前回確認 SHA: \`${lastSeenSha}\``);
+    lines.push(`- 最新上流 SHA: \`${upstreamHeadSha}\``);
+    if (change.headLine) {
+      lines.push(`- 最新コミット: \`${change.headLine}\``);
+    }
+    lines.push(`- コミット URL: https://github.com/${upstreamRepo}/commit/${upstreamHeadSha}`);
+  }
+
+  if (runUrl) {
+    lines.push('');
+    lines.push(`実行ログ: ${runUrl}`);
+  }
+  lines.push('');
+  lines.push('※ 自動マージは行いません。必要に応じて方針 B に従い選択移植を検討してください。');
+  lines.push(`<!-- upstream-seen: ${upstreamHeadSha} -->`);
+  return lines.join('\n');
+}
+
+function main() {
+  const repo = process.env.GITHUB_REPOSITORY;
+  if (!repo) {
+    console.error('GITHUB_REPOSITORY is required');
+    process.exit(1);
+  }
+  const upstreamRepo = process.env.UPSTREAM_REPO || UPSTREAM_REPO;
+  const upstreamUrl = process.env.UPSTREAM_URL || `https://github.com/${upstreamRepo}.git`;
+  const initialSha = process.env.INITIAL_UPSTREAM_SHA || INITIAL_UPSTREAM_SHA;
+  const runUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_RUN_ID
+    ? `${process.env.GITHUB_SERVER_URL}/${repo}/actions/runs/${process.env.GITHUB_RUN_ID}`
+    : '';
+
+  const workDir = mkdtempSync(path.join(tmpdir(), 'upstream-watch-'));
+  try {
+    const bareDir = path.join(workDir, 'upstream.git');
+    execFileSync('git', ['init', '--bare', bareDir], { stdio: 'pipe' });
+    execFileSync('git', ['-C', bareDir, 'fetch', '--no-tags', upstreamUrl, `refs/heads/${UPSTREAM_BRANCH}:refs/heads/${UPSTREAM_BRANCH}`], {
+      stdio: 'pipe',
+    });
+    const upstreamHeadSha = execFileSync('git', ['-C', bareDir, 'rev-parse', `refs/heads/${UPSTREAM_BRANCH}`], {
+      encoding: 'utf8',
+    }).trim();
+
+    const issuesJson = execFileSync(
+      'gh',
+      [
+        'issue', 'list',
+        '--repo', repo,
+        '--state', 'all',
+        '--search', `in:title "${UPSTREAM_WATCH_TITLE}"`,
+        '--limit', '20',
+        '--json', 'number,state,title,body,comments,updatedAt',
+      ],
+      { encoding: 'utf8' },
+    );
+    const issues = JSON.parse(issuesJson);
+    const { lastSeenSha, openIssueNumber } = resolveWatchState(issues, initialSha);
+    const change = classifyUpstreamChange(bareDir, lastSeenSha, upstreamHeadSha);
+
+    console.log(JSON.stringify({
+      upstreamRepo,
+      lastSeenSha,
+      upstreamHeadSha,
+      kind: change.kind,
+      openIssueNumber,
+      ...(change.kind === 'new-commits' ? { count: change.count } : {}),
+    }));
+
+    if (change.kind === 'unchanged') {
+      console.log('No upstream change detected; skipping notification.');
+      return;
+    }
+
+    const body = formatNotificationBody({ change, lastSeenSha, upstreamHeadSha, upstreamRepo, runUrl });
+    const bodyFile = path.join(workDir, 'issue-body.md');
+    writeFileSync(bodyFile, body, 'utf8');
+
+    if (openIssueNumber !== null) {
+      execFileSync('gh', ['issue', 'comment', String(openIssueNumber), '--repo', repo, '--body-file', bodyFile], {
+        stdio: 'inherit',
+      });
+    } else {
+      execFileSync('gh', ['issue', 'create', '--repo', repo, '--title', UPSTREAM_WATCH_TITLE, '--body-file', bodyFile], {
+        stdio: 'inherit',
+      });
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}
