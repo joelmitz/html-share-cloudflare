@@ -402,18 +402,32 @@ export function bundleHtml(sourceFile: string, roots: string[], maxAssetBytes: n
   return injectMobileHelpers(addOgp(addMeta(html), og));
 }
 
+function readInlineHelper(file: string): string {
+  const source = readFileSync(path.join(packageRoot(), 'web', file), 'utf8').trim();
+  // 閉じタグを文字どおり含むと、HTMLの解析（script）か後段の置換（body）がそこで切れる
+  if (/<\/(script|body)/i.test(source)) {
+    throw new Error(`web/${file} contains a closing script/body tag and cannot be inlined safely`);
+  }
+  return source;
+}
+
 function injectMobileHelpers(html: string): string {
   // 閲覧面は script-src が 'unsafe-inline' data: だけなので、相対パスのJSは読めない。
   // 表とカレンダーの畳み込みはAPIを呼ばない（connect-src 'none' のまま）ので、
   // 中身をインラインで埋め込む。
   let tag = ['mobile-tables.js', 'mobile-calendar.js', 'pull-to-refresh.js']
-    .map((file) => `<script>${readFileSync(path.join(packageRoot(), 'web', file), 'utf8').trim()}</script>`)
+    .map((file) => `<script>${readInlineHelper(file)}</script>`)
     .join('\n');
   // 図の拡大は data-zoom の付いた図があるページにだけ埋め込む
   const zoom = /\sdata-zoom[\s>=]/.test(html)
-    ? `\n<script>${readFileSync(path.join(packageRoot(), 'web', 'fig-zoom.js'), 'utf8').trim()}</script>`
+    ? `\n<script>${readInlineHelper('fig-zoom.js')}</script>`
     : '';
-  tag += zoom;
+  // フォルダ名コピー補助は data-copy 属性があるページに1回だけ埋め込む。
+  // 自前でクリック処理を持つ要素は data-copy-handled 属性で除外する（スクリプト内容の推定はしない）。
+  const copy = /\sdata-copy\s*=/i.test(html)
+    ? `\n<script>${readInlineHelper('copy-name.js')}</script>`
+    : '';
+  tag += zoom + copy;
   if (/<\/body>/i.test(html)) return html.replace(/<\/body>/i, `${tag}\n</body>`);
   return `${html}\n${tag}\n`;
 }

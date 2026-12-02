@@ -42,7 +42,7 @@ fork 両ブランチ（`origin/main` `9db556b`・`origin/feature/multi-machine-p
 
 | 機能（上流 1.0 ソース） | fork の現状（実測） | 上流 1.0 固有の差分・追加価値 | 判定 |
 |---|---|---|---|
-| **フォルダ名コピー補助**（`shell/copy-name.js`、`scripts/build.mjs` の条件付き埋め込み） | **未実装**（`origin/main`・`origin/feature/multi-machine-publish` ともに `data-copy` 0 件） | `[data-copy]` ボタンを含む HTML にだけクリップボードコピー用スクリプトをビルド時インライン埋め込み（自前で `querySelectorAll('[data-copy]')` を持つページには二重注入しない、`</script`・`</body` 混入防止チェック付き）。閲覧面の厳格な CSP に適合し Worker / D1 / R2 変更不要 | **初回移植候補（採用）** |
+| **フォルダ名コピー補助**（`shell/copy-name.js`、`scripts/build.mjs` の条件付き埋め込み） | **未実装**（`origin/main`・`origin/feature/multi-machine-publish` ともに `data-copy` 0 件） | `[data-copy]` ボタンを含む HTML にクリップボードコピー用スクリプトをビルド時インライン埋め込み（当フォーク移植時は自前処理要素へ `data-copy-handled` 属性を付ける明示マーカーへ一本化、`</script`・`</body` 混入防止チェック付き）。閲覧面の厳格な CSP に適合し Worker / D1 / R2 変更不要 | **初回移植候補（採用）** |
 | **OGP 実機検証スクリプト**（`scripts/check-og.mjs`） | **未実装**（OGP 生成は `src/bundle.ts` にあるが、配信 URL をクローラー UA で検査する CLI がない） | `Twitterbot/1.0` で公開/共有 URL の `og:title` / `og:description` / `og:image` / `twitter:card` と画像実在を機械検証。Cloudflare 向けに `INSTANCE_DIR` / `SHARE_ORIGIN` 依存を置換して移植可能 | 次点候補（別 PR で検討） |
 | **共有 URL の期限延長**（`scripts/share-extension.mjs`・`share-extend.mjs`） | **未実装**（`extend` 関連 0 件） | 配布済み共有 URL のまま期限を延長。Cloudflare 版は `workers/content` が現在 D1 / KV バインディングを持たないため、Worker バインディング＋永続ストア設計を伴う中規模設計が必要 | 将来候補（別途設計） |
 | **速報版ステージ帯**（`scripts/page-stage.mjs`） | **未実装** | `<meta name="brief-stage" content="preview">` 付きページへの検査前帯挿入。上流は AWS S3・Puppeteer・macOS Chrome 前提の 3 段ワークフローと結合しているため切り出し設計が必要 | 将来候補（別途設計） |
@@ -56,7 +56,7 @@ fork 両ブランチ（`origin/main` `9db556b`・`origin/feature/multi-machine-p
 
 1. **fork に未実装であることが実測済み**: `origin/main`・`origin/feature/multi-machine-publish` のいずれにも `data-copy` 処理は存在しない。
 2. **既存アーキテクチャへの完全適合**: 当フォークの `src/bundle.ts`（`injectMobileHelpers`）は、閲覧面の厳格な CSP（`script-src 'unsafe-inline' data:`・`connect-src 'none'`）に合わせて `web/fig-zoom.js` 等を条件付きで `</body>` 直前にインライン埋め込みしている。`web/copy-name.js` も `data-copy=` を含むページにだけ条件付き埋め込みする同型設計で自然に統合でき、Worker / D1 / R2 の変更を一切要しない。
-3. **二重登録・破損の防止とテスト容易性**: ページ側が自前で `querySelectorAll('[data-copy]')` を持つ場合は注入をスキップし、`</script`・`</body` 混入防止チェックも含めてユニットテストで自動検証できる。
+3. **明示マーカーによる互換・移行契約とテスト容易性**: ページ側が自前で `[data-copy]` のクリック処理を実装する場合は対象要素に `data-copy-handled` 属性を付ける契約とし、補助スクリプトは `data-copy-handled` 付き要素をスキップする（fork 既存ページに `[data-copy]` 自前処理は存在しないため、スクリプト内容の推定やグローバル監視を行わず明示マーカーへ一本化する）。`</script`・`</body` 混入防止チェックおよびコピー失敗時表示も含めてユニットテストで自動検証できる。
 4. **両ブランチでの互換性**: `src/bundle.ts` の `injectMobileHelpers` 周辺は `main` と `feature/multi-machine-publish` で同一であり、将来の追従移植で競合しにくい。
 
 ## 5. 進め方
