@@ -44,6 +44,7 @@
     "validate:skill": "node scripts/validate-skill.mjs skills/mobile skills/create-html skills/inbox",
     "validate:plugin": "node scripts/validate-plugin.mjs .",
     "security:scan": "node scripts/security-scan.mjs",
+    "check:og": "node scripts/check-og.mjs",
     "audit:prod": "npm audit --omit=dev --audit-level=high",
     "verify": "npm run check && npm test && npm run test:workers && npm run validate:skill && npm run validate:plugin && npm run security:scan && npm run audit:prod",
     "preview": "node scripts/preview.mjs .html-share/build/console",

@@ -43,7 +43,7 @@ fork 両ブランチ（`origin/main` `9db556b`・`origin/feature/multi-machine-p
 | 機能（上流 1.0 ソース） | fork の現状（実測） | 上流 1.0 固有の差分・追加価値 | 判定 |
 |---|---|---|---|
 | **フォルダ名コピー補助**（`shell/copy-name.js`、`scripts/build.mjs` の条件付き埋め込み） | **未実装**（`origin/main`・`origin/feature/multi-machine-publish` ともに `data-copy` 0 件） | `[data-copy]` ボタンを含む HTML にクリップボードコピー用スクリプトをビルド時インライン埋め込み（当フォーク移植時は自前処理要素へ `data-copy-handled` 属性を付ける明示マーカーへ一本化、`</script`・`</body` 混入防止チェック付き）。閲覧面の厳格な CSP に適合し Worker / D1 / R2 変更不要 | **初回移植候補（採用）** |
-| **OGP 実機検証スクリプト**（`scripts/check-og.mjs`） | **未実装**（OGP 生成は `src/bundle.ts` にあるが、配信 URL をクローラー UA で検査する CLI がない） | `Twitterbot/1.0` で公開/共有 URL の `og:title` / `og:description` / `og:image` / `twitter:card` と画像実在を機械検証。Cloudflare 向けに `INSTANCE_DIR` / `SHARE_ORIGIN` 依存を置換して移植可能 | 次点候補（別 PR で検討） |
+| **OGP 実機検証スクリプト**（`scripts/check-og.mjs`） | **未実装**（OGP 生成は `src/bundle.ts` にあるが、配信 URL をクローラー UA で検査する CLI がない） | `Twitterbot/1.0` で公開/共有 URL の `og:title` / `og:description` / `og:image` / `twitter:card` と画像実在を機械検証。Cloudflare 向けに `INSTANCE_DIR` / `SHARE_ORIGIN` 依存を置換して `scripts/check-og.mjs` として移植 | **第 2 弾移植（実施）** |
 | **共有 URL の期限延長**（`scripts/share-extension.mjs`・`share-extend.mjs`） | **未実装**（`extend` 関連 0 件） | 配布済み共有 URL のまま期限を延長。Cloudflare 版は `workers/content` が現在 D1 / KV バインディングを持たないため、Worker バインディング＋永続ストア設計を伴う中規模設計が必要 | 将来候補（別途設計） |
 | **速報版ステージ帯**（`scripts/page-stage.mjs`） | **未実装** | `<meta name="brief-stage" content="preview">` 付きページへの検査前帯挿入。上流は AWS S3・Puppeteer・macOS Chrome 前提の 3 段ワークフローと結合しているため切り出し設計が必要 | 将来候補（別途設計） |
 | **本文幅拡張＋SVG 図文字サイズ調整**（`shell/page-widen.js`） | **実装済み**（`web/mobile-tables.js:9–68` に同一ロジックが存在し、`src/bundle.ts` がインライン埋め込み済み。両 fork ブランチで blob `a06969c6` 一致） | 上流 1.0 は `mobile-tables.js` から別ファイルへ分割したのみで機能差分なし | **移植不要（実装済み）** |
