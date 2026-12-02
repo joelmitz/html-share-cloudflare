@@ -9,6 +9,15 @@
 //    ここに body・script の閉じタグを文字どおり書かないこと。
 (() => {
   document.querySelectorAll('[data-copy]').forEach((b) => {
+    if (
+      b.dataset.mbCopyBound === '1'
+      || b.hasAttribute('data-copy-handled')
+      || b.hasAttribute('onclick')
+      || typeof b.onclick === 'function'
+    ) {
+      return;
+    }
+    b.dataset.mbCopyBound = '1';
     const orig = b.textContent;
     let timer = null;
     const flash = (label, state) => {

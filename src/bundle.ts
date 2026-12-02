@@ -411,6 +411,21 @@ function readInlineHelper(file: string): string {
   return source;
 }
 
+function hasSelfCopyHandler(html: string): boolean {
+  // ボタン単位で data-copy-handled を明示しているページでは、未処理ボタンを残さないため注入を止めない
+  if (/\sdata-copy-handled(?:\s|=|>|\/)/i.test(html)) return false;
+  for (const match of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)) {
+    const body = match[1];
+    if (
+      /querySelectorAll\s*\(\s*['"]\[data-copy\]/i.test(body)
+      && /addEventListener\s*\(\s*['"]click['"]/i.test(body)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function injectMobileHelpers(html: string): string {
   // 閲覧面は script-src が 'unsafe-inline' data: だけなので、相対パスのJSは読めない。
   // 表とカレンダーの畳み込みはAPIを呼ばない（connect-src 'none' のまま）ので、
@@ -422,8 +437,10 @@ function injectMobileHelpers(html: string): string {
   const zoom = /\sdata-zoom[\s>=]/.test(html)
     ? `\n<script>${readInlineHelper('fig-zoom.js')}</script>`
     : '';
-  // フォルダ名コピー補助は data-copy のあるページにだけ埋め込む（ページが自前で登録済みなら二重登録しない）
-  const copy = /\sdata-copy=/.test(html) && !/querySelectorAll\(['"]\[data-copy\]/.test(html)
+  // フォルダ名コピー補助は data-copy 属性があるページに埋め込む。
+  // ページ全体で [data-copy] に click ハンドラーを登録済みの既存ページは二重登録を避け、
+  // ボタン単位の除外は data-copy-handled / onclick で copy-name.js 側がスキップする。
+  const copy = /\sdata-copy\s*=/i.test(html) && !hasSelfCopyHandler(html)
     ? `\n<script>${readInlineHelper('copy-name.js')}</script>`
     : '';
   tag += zoom + copy;

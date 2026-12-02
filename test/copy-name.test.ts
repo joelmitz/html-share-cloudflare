@@ -24,20 +24,43 @@ interface MockBody {
   removeChild: (el: MockTextarea) => MockTextarea;
 }
 
+interface MockButtonSpec {
+  copyValue?: string | null;
+  label?: string;
+  attributes?: Record<string, string>;
+  onclick?: (() => void) | null;
+}
+
+function createButton(spec: MockButtonSpec = {}) {
+  const listeners: (() => void)[] = [];
+  const attrs: Record<string, string> = { ...(spec.attributes ?? {}) };
+  if (spec.copyValue !== null) {
+    attrs['data-copy'] = spec.copyValue === undefined ? 'project-folder' : spec.copyValue;
+  }
+  const button = {
+    textContent: spec.label ?? 'フォルダ名をコピー',
+    dataset: {} as Record<string, string>,
+    onclick: spec.onclick ?? null,
+    getAttribute: (name: string) => (Object.hasOwn(attrs, name) ? attrs[name] : null),
+    hasAttribute: (name: string) => Object.hasOwn(attrs, name),
+    addEventListener: (event: string, fn: () => void) => {
+      if (event === 'click') listeners.push(fn);
+    },
+    clickCount: () => listeners.length,
+    triggerClick: () => {
+      for (const fn of listeners) fn();
+    },
+  };
+  return button;
+}
+
 function createHarness(options: {
   copyValue?: string | null;
+  buttons?: MockButtonSpec[];
   clipboardWrite?: ((text: string) => Promise<void>) | null;
   execCommand?: ((cmd: string) => boolean) | null;
 }) {
-  const listeners = new Map<string, () => void>();
-  const button = {
-    textContent: 'フォルダ名をコピー',
-    dataset: {} as Record<string, string>,
-    getAttribute: (name: string) => (name === 'data-copy' ? (options.copyValue === undefined ? 'project-folder' : options.copyValue) : null),
-    addEventListener: (event: string, fn: () => void) => {
-      listeners.set(event, fn);
-    },
-  };
+  const buttons = (options.buttons ?? [{ copyValue: options.copyValue }]).map((spec) => createButton(spec));
   const body: MockBody = {
     children: [],
     appendChild(el) {
@@ -55,7 +78,7 @@ function createHarness(options: {
   const createdTextareas: MockTextarea[] = [];
   const document = {
     body,
-    querySelectorAll: (selector: string) => (selector === '[data-copy]' ? [button] : []),
+    querySelectorAll: (selector: string) => (selector === '[data-copy]' ? buttons : []),
     createElement: (tag: string) => {
       assert.equal(tag, 'textarea');
       const ta: MockTextarea = {
@@ -105,11 +128,13 @@ function createHarness(options: {
     },
   });
 
-  vm.runInContext(COPY_NAME_JS, context);
+  const runScript = () => vm.runInContext(COPY_NAME_JS, context);
+  runScript();
+
+  const button = buttons[0];
   const click = () => {
-    const handler = listeners.get('click');
-    assert.ok(handler, 'click handler should be registered');
-    handler();
+    assert.ok(button.clickCount() > 0, 'click handler should be registered');
+    button.triggerClick();
   };
   const flushTimers = () => {
     for (const [id, entry] of [...timers.entries()]) {
@@ -117,30 +142,79 @@ function createHarness(options: {
       entry.fn();
     }
   };
-  return { button, body, createdTextareas, timers, cleared, click, flushTimers };
+  return { button, buttons, body, createdTextareas, timers, cleared, click, flushTimers, runScript };
 }
 
-test('bundleHtml injects copy-name.js only when data-copy is present and not self-handled', () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'html-share-copy-name-'));
+test('bundleHtml detects data-copy across valid HTML forms (standard, spaces, uppercase)', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'html-share-copy-forms-'));
   const resolvedRoot = realpathSync(root);
 
-  const withCopy = path.join(root, 'with-copy.html');
-  writeFileSync(withCopy, '<!doctype html><html><body><button data-copy="my-dir">コピー</button></body></html>');
-  const bundledWithCopy = bundleHtml(withCopy, [resolvedRoot], 1024);
-  assert.match(bundledWithCopy, /コピーできませんでした/);
+  const cases = [
+    ['ordinary.html', '<button data-copy="my-dir">コピー</button>', true],
+    ['spaces.html', '<button data-copy = "my-dir">コピー</button>', true],
+    ['uppercase.html', '<button DATA-COPY="my-dir">コピー</button>', true],
+    ['without-copy.html', '<p>plain</p>', false],
+  ] as const;
 
-  const withoutCopy = path.join(root, 'without-copy.html');
-  writeFileSync(withoutCopy, '<!doctype html><html><body><p>plain</p></body></html>');
-  const bundledWithoutCopy = bundleHtml(withoutCopy, [resolvedRoot], 1024);
-  assert.doesNotMatch(bundledWithoutCopy, /コピーできませんでした/);
+  for (const [name, snippet, shouldInject] of cases) {
+    const file = path.join(root, name);
+    writeFileSync(file, `<!doctype html><html><body>${snippet}</body></html>`);
+    const bundled = bundleHtml(file, [resolvedRoot], 1024);
+    if (shouldInject) assert.match(bundled, /コピーできませんでした/, `${name} should inject copy-name.js`);
+    else assert.doesNotMatch(bundled, /コピーできませんでした/, `${name} should not inject copy-name.js`);
+  }
+});
 
+test('bundleHtml distinguishes query-only, partially handled, and fully self-handled pages', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'html-share-copy-handlers-'));
+  const resolvedRoot = realpathSync(root);
+
+  // 列挙のみ（click ハンドラー登録なし）→ 注入する
+  const queryOnly = path.join(root, 'query-only.html');
+  writeFileSync(
+    queryOnly,
+    '<!doctype html><html><body><button data-copy="dir-a">コピー</button><script>const n = document.querySelectorAll(\'[data-copy]\').length; console.log(n);</script></body></html>',
+  );
+  assert.match(bundleHtml(queryOnly, [resolvedRoot], 1024), /コピーできませんでした/);
+
+  // 一部処理済み（data-copy-handled で明示されたボタンと未処理ボタンが混在）→ 注入し、未処理ボタンを残さない
+  const mixed = path.join(root, 'mixed.html');
+  writeFileSync(
+    mixed,
+    '<!doctype html><html><body><button data-copy="dir-a" data-copy-handled>A</button><button data-copy="dir-b">B</button><script>document.querySelectorAll(\'[data-copy]\')[0].addEventListener(\'click\', () => {});</script></body></html>',
+  );
+  assert.match(bundleHtml(mixed, [resolvedRoot], 1024), /コピーできませんでした/);
+
+  // 実際に全ボタンへ click ハンドラーを登録する既存ページ → 二重登録を避けて注入しない
   const selfHandled = path.join(root, 'self-handled.html');
   writeFileSync(
     selfHandled,
-    '<!doctype html><html><body><button data-copy="my-dir">コピー</button><script>document.querySelectorAll(\'[data-copy]\')</script></body></html>',
+    '<!doctype html><html><body><button data-copy="dir-a">コピー</button><script>document.querySelectorAll(\'[data-copy]\').forEach((b) => b.addEventListener(\'click\', () => {}));</script></body></html>',
   );
-  const bundledSelfHandled = bundleHtml(selfHandled, [resolvedRoot], 1024);
-  assert.doesNotMatch(bundledSelfHandled, /コピーできませんでした/);
+  assert.doesNotMatch(bundleHtml(selfHandled, [resolvedRoot], 1024), /コピーできませんでした/);
+});
+
+test('copy-name.js skips buttons marked with data-copy-handled or onclick and binds remaining buttons once', () => {
+  const harness = createHarness({
+    buttons: [
+      { copyValue: 'handled-dir', label: 'A', attributes: { 'data-copy-handled': '' } },
+      { copyValue: 'onclick-dir', label: 'B', attributes: { onclick: 'customCopy()' } },
+      { copyValue: 'unhandled-dir', label: 'C' },
+    ],
+    clipboardWrite: null,
+    execCommand: () => true,
+  });
+
+  // 再実行しても二重登録されない
+  harness.runScript();
+
+  assert.equal(harness.buttons[0].clickCount(), 0);
+  assert.equal(harness.buttons[1].clickCount(), 0);
+  assert.equal(harness.buttons[2].clickCount(), 1);
+
+  harness.buttons[2].triggerClick();
+  assert.equal(harness.buttons[2].textContent, 'コピーしました');
+  assert.equal(harness.buttons[2].dataset.copyState, 'copied');
 });
 
 test('copy-name.js contains no literal closing script or body tags', () => {
